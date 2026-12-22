@@ -9,25 +9,53 @@ Configuration via environment variables:
   GROK_REASONING_EFFORT: Reasoning effort for grok CLI (default: "low")
 """
 
+import email.utils
 import json
+import math
 import os
+import random
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from typing import Optional
+
+
+def _compute_retry_delay(attempt: int, retry_after: Optional[str] = None, max_delay: float = 60.0) -> Optional[float]:
+    """Compute non-negative retry delay (seconds), or None if server Retry-After exceeds max_delay."""
+    base = min(max_delay, 2.0 * (2**attempt))
+    if retry_after:
+        val = retry_after.strip()
+        sec: Optional[float] = None
+        try:
+            sec = float(val)
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(val)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                sec = (dt - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                sec = None
+        if sec is not None and math.isfinite(sec) and sec >= 0.0:
+            if sec > max_delay:
+                return None
+            return sec + random.uniform(0.0, 2.0)
+    return base + random.uniform(0.0, 2.0)
 
 
 def _call_openai_compat(
     prompt: str,
     system_prompt: Optional[str] = None,
+    model: Optional[str] = None,
     temperature: float = 0.9,
     max_tokens: int = 2048,
     timeout: int = 120,
     max_retries: int = 5,
 ) -> str:
     base_url = os.environ["LLM_BASE_URL"].rstrip("/")
-    model = os.environ.get("LLM_MODEL", "default")
+    model = model or os.environ.get("LLM_MODEL", "default")
     api_key = os.environ.get("LLM_API_KEY", "EMPTY")
 
     messages = []
@@ -56,16 +84,43 @@ def _call_openai_compat(
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            if content is None:
-                raise RuntimeError("Empty content in chat completion response")
+            if isinstance(data, dict) and data.get("error"):
+                raise RuntimeError(f"API error in 200 response for model={model!r}: {data['error']}")
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list) or not choices:
+                raise RuntimeError(f"Empty/missing choices for model={model!r}: {str(data)[:300]}")
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                raise RuntimeError(f"Malformed choice for model={model!r}: {choice!r}")
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError(f"Truncated response (finish_reason='length') for model={model!r}")
+            msg = choice.get("message")
+            if not isinstance(msg, dict):
+                raise RuntimeError(f"Malformed message for model={model!r}: {msg!r}")
+            content = msg.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise RuntimeError(f"Empty content in chat completion response for model={model!r}")
             return content.strip()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+            last_err = RuntimeError(f"HTTP {exc.code} for model={model!r}: {body}")
+            retryable = exc.code in (408, 429) or exc.code >= 500
+            if retryable and attempt + 1 < max_retries:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                delay = _compute_retry_delay(attempt, retry_after)
+                if delay is None:
+                    raise RuntimeError(
+                        f"HTTP {exc.code} for model={model!r}: Retry-After ({retry_after!r}) exceeds max_delay"
+                    ) from exc
+                time.sleep(delay)
+                continue
+            raise last_err from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = exc
             if attempt + 1 < max_retries:
-                time.sleep(2 * (2**attempt))
+                time.sleep(_compute_retry_delay(attempt))
                 continue
-            raise RuntimeError(f"OpenAI-compatible LLM request failed: {exc}") from exc
+            raise RuntimeError(f"OpenAI-compatible LLM request failed for model={model!r}: {exc}") from exc
     raise RuntimeError(f"LLM request failed after retries: {last_err}")
 
 
@@ -131,6 +186,8 @@ def call_llm(
     temperature: float = 0.9,
     max_tokens: int = 2048,
     timeout: int = 120,
+    *,
+    model: Optional[str] = None,
 ) -> str:
     """Run one independent single-turn LLM call using the configured backend."""
     backend = os.environ.get("LLM_BACKEND")
@@ -141,6 +198,7 @@ def call_llm(
         return _call_openai_compat(
             prompt=prompt,
             system_prompt=system_prompt,
+            model=model,
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
@@ -149,6 +207,7 @@ def call_llm(
         return _call_grok_cli(
             prompt=prompt,
             system_prompt=system_prompt,
+            model=model,
             timeout=timeout,
         )
     raise ValueError(f"Unknown LLM_BACKEND: {backend!r} (expected 'openai' or 'grok')")
