@@ -179,8 +179,7 @@ class EvalState:
                 return 429, {
                     "error": f"Eval budget exhausted ({self.eval_count}/{self.max_evals}). Stop and leave your best generator in ./generator.py."
                 }
-            self.eval_count += 1
-            idx = self.eval_count
+            idx = self.eval_count + 1
             base_seed = 10000 + idx * 1000
             gen_code = self.gen_path.read_text(encoding="utf-8")
 
@@ -196,14 +195,31 @@ class EvalState:
                     alpha=self.alpha,
                 )
             except Exception as exc:
-                return 500, {"error": str(exc), "eval_index": idx, "max_evals": self.max_evals}
+                # Log failed attempt without consuming the eval budget
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                with open(LOG_FILE, "a", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps(
+                            {
+                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "status": "error",
+                                "eval_index": idx,
+                                "error": str(exc),
+                                "generator_code": gen_code,
+                            }
+                        )
+                        + "\n"
+                    )
+                return 500, {"error": str(exc), "eval_index": self.eval_count, "max_evals": self.max_evals}
 
+            self.eval_count += 1
             report["eval_index"] = idx
             report["max_evals"] = self.max_evals
 
             # External crash-resilient log
             log_entry = {
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "status": "ok",
                 "eval_index": idx,
                 "report": report,
                 "generator_code": gen_code,
@@ -216,7 +232,7 @@ class EvalState:
                 self.best_p_global = report["p_global"]
                 BEST_GEN_FILE.write_text(gen_code, encoding="utf-8")
 
-            # Return only the firewall-safe report (no X_val, no X'_synth, no raw distances)
+            # Return firewall-safe report (includes raw Energy Distance to break p=0.001 ties)
             public_report = {
                 "eval_index": idx,
                 "max_evals": self.max_evals,
@@ -229,6 +245,7 @@ class EvalState:
                 "stats": [
                     {
                         "name": s["name"],
+                        "observed": s["observed"],
                         "p_value": s["p_value"],
                         "passed": s["passed"],
                     }

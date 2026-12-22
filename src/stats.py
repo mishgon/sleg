@@ -1,12 +1,13 @@
-"""Foundation test suite F_0 (3 orthogonal, non-redundant tests) + Critic extension helper.
+"""Foundation test suite F_0 (3 complementary Energy Distance tests) + Critic helper.
 
-F_0:
-  1. semantic_distribution : Unbiased Energy Distance in pretrained embedding space.
-  2. memorization          : Two-sided mean diff of max embedding cosine similarity to X_train.
-  3. length_distribution   : Unbiased 1D Energy Distance on word_count.
+Every test in F_0 (and every future Critic) is a feature map f: X -> R^d (d >= 1)
+paired with the unbiased U-statistic Energy Distance ED(f_# P, f_# Q):
+  1. semantic_distribution : f(x) = L2-normalized embedding(x) in R^D
+  2. memorization          : f(x) = max_{t in X_train} cos(embed(x), embed(t)) in R^1
+  3. length_distribution   : f(x) = word_count(x) in R^1
 """
 
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence, Union
 
 import numpy as np
 
@@ -15,10 +16,16 @@ from perm_test import TestStatistic
 
 
 def pairwise_euclidean(vecs: np.ndarray) -> np.ndarray:
-    """Compute exact (N, N) Euclidean distance matrix for an (N, D) float64 array."""
+    """Compute (N, N) Euclidean distance matrix for an (N, D) float64 array with exact zero diagonal."""
+    if vecs.ndim == 1:
+        dist = np.abs(vecs[:, None] - vecs[None, :])
+        np.fill_diagonal(dist, 0.0)
+        return dist
     sq = np.sum(vecs * vecs, axis=1, keepdims=True)
     dist2 = np.maximum(sq + sq.T - 2.0 * (vecs @ vecs.T), 0.0)
-    return np.sqrt(dist2)
+    dist = np.sqrt(dist2)
+    np.fill_diagonal(dist, 0.0)
+    return dist
 
 
 def energy_distance_from_matrix(dist: np.ndarray, idx_a: np.ndarray, idx_b: np.ndarray) -> float:
@@ -26,6 +33,7 @@ def energy_distance_from_matrix(dist: np.ndarray, idx_a: np.ndarray, idx_b: np.n
 
     ED_unbiased(A, B) = 2 * E[d(X, Y)] - E[d(X, X')] - E[d(Y, Y')],
     excluding self-pairs (diagonal zeros) so unequal group sizes have zero finite-sample bias.
+    Note: under H_0, the unbiased estimator has mean 0 and can take small negative values.
     """
     na = idx_a.shape[0]
     nb = idx_b.shape[0]
@@ -35,17 +43,11 @@ def energy_distance_from_matrix(dist: np.ndarray, idx_a: np.ndarray, idx_b: np.n
     return float(2.0 * cross - within_a - within_b)
 
 
-def abs_mean_diff(scores: np.ndarray, idx_a: np.ndarray, idx_b: np.ndarray) -> float:
-    return float(abs(scores[idx_a].mean() - scores[idx_b].mean()))
-
-
 def build_foundation_suite(
     embed_fn: Optional[Callable[[Sequence[str]], np.ndarray]] = None,
 ) -> List[TestStatistic]:
     """Build the 3-test Foundation Suite F_0, sharing embeddings across tests 1 and 2."""
     embed = embed_fn or embed_texts
-
-    # Tiny per-call cache keyed on tuple(pooled) so tests 1 & 2 embed pooled texts only once.
     cache = {}
 
     def _get_pooled_embs(pooled: Sequence[str]) -> np.ndarray:
@@ -61,19 +63,17 @@ def build_foundation_suite(
         return cache[key]
 
     def prep_semantic_dist(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
-        embs = _get_pooled_embs(pooled)
-        return pairwise_euclidean(embs)
+        return pairwise_euclidean(_get_pooled_embs(pooled))
 
     def prep_memorization(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
         embs = _get_pooled_embs(pooled)
         train_embs = _get_train_embs(x_train)
-        # Embeddings are L2-normalized, so dot product == cosine similarity.
-        sims = embs @ train_embs.T
-        return np.max(sims, axis=1)
+        max_sim = np.max(embs @ train_embs.T, axis=1)
+        return pairwise_euclidean(max_sim)
 
     def prep_length_dist(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
         counts = np.array([float(len(t.split())) for t in pooled], dtype=np.float64)
-        return np.abs(counts[:, None] - counts[None, :])
+        return pairwise_euclidean(counts)
 
     return [
         TestStatistic(
@@ -84,9 +84,9 @@ def build_foundation_suite(
         ),
         TestStatistic(
             name="memorization",
-            description="Nearest-neighbor semantic similarity to X_train matches held-out real tasks (neither copying/paraphrasing nor drifting).",
+            description="Full distribution of nearest-neighbor semantic similarity to X_train matches held-out real tasks.",
             prepare=prep_memorization,
-            stat=abs_mean_diff,
+            stat=energy_distance_from_matrix,
         ),
         TestStatistic(
             name="length_distribution",
@@ -97,34 +97,20 @@ def build_foundation_suite(
     ]
 
 
-def make_scalar_critic_stat(
+def make_critic_stat(
     name: str,
     description: str,
-    featurize_fn: Callable[[str, Sequence[str]], float],
-    mode: str = "energy",
+    featurize_fn: Callable[[str, Sequence[str]], Union[float, Sequence[float], np.ndarray]],
 ) -> TestStatistic:
-    """Helper for Phase 2: turn any per-task scalar feature f(x, x_train) -> float into a TestStatistic."""
-    if mode == "energy":
-        def _prep(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
-            vals = np.array([float(featurize_fn(x, x_train)) for x in pooled], dtype=np.float64)
-            return np.abs(vals[:, None] - vals[None, :])
+    """Turn any feature map f(x, x_train) -> R^d (d >= 1) into an Energy Distance TestStatistic."""
+    def _prep(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
+        feats = [np.asarray(featurize_fn(x, x_train), dtype=np.float64) for x in pooled]
+        arr = np.stack(feats, axis=0)
+        return pairwise_euclidean(arr)
 
-        return TestStatistic(
-            name=name,
-            description=description,
-            prepare=_prep,
-            stat=energy_distance_from_matrix,
-        )
-
-    if mode == "mean_diff":
-        def _prep(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
-            return np.array([float(featurize_fn(x, x_train)) for x in pooled], dtype=np.float64)
-
-        return TestStatistic(
-            name=name,
-            description=description,
-            prepare=_prep,
-            stat=abs_mean_diff,
-        )
-
-    raise ValueError(f"Unknown mode: {mode!r} (expected 'energy' or 'mean_diff')")
+    return TestStatistic(
+        name=name,
+        description=description,
+        prepare=_prep,
+        stat=energy_distance_from_matrix,
+    )

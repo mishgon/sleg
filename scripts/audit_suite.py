@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Mandatory pre-flight audit of the Foundation Suite F_0.
+"""Pre-flight audit of the Foundation Suite F_0.
 
-Verifies three statistical properties BEFORE running any optimization agent:
+Decouples method correctness (synthetic defects with known ground truth) from
+empirical baseline evaluation (G_0):
   1. Null calibration (real vs. real): 20 random splits of X_dev into
-     (ref=15, pseudo_synth=17, pseudo_val=18) -> p_global should look Uniform(0,1).
-  2. Copying check (G_copy = Uniform(X_train), n_synth=50 vs X_val):
-     MUST decisively reject (p_global <= 0.01).
-  3. Baseline mode-collapse check (G_0 = workspace/generator.py, n_synth=50 vs X_val):
-     MUST decisively reject (p_global <= 0.01). Pass --skip-g0 to run tests 1 & 2 only.
+     (ref=15, pseudo_synth=17, pseudo_val=18).
+  2. Per-test sensitivity matrix on 3 controlled defects:
+     - Exact copying (Uniform(X_train)) -> `memorization` MUST reject (p <= 0.01)
+     - Domain collapse (single domain only) -> `semantic_distribution` MUST reject (p <= 0.01)
+     - Length collapse (all truncated to ~30 words) -> `length_distribution` MUST reject (p <= 0.01)
+  3. Optional empirical baseline diagnostic (G_0): reported without asserting failure.
 """
 
 import argparse
@@ -31,20 +33,28 @@ DATA_DIR = ROOT / "data"
 WORKSPACE_DIR = ROOT / "workspace"
 
 
+def _stat_p(res, name: str) -> float:
+    for s in res.stats:
+        if s["name"] == name:
+            return float(s["p_value"])
+    raise KeyError(name)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--n-null-trials", type=int, default=20)
     parser.add_argument("--n-synth", type=int, default=50)
     parser.add_argument("--n-perms", type=int, default=1000)
     parser.add_argument("--max-workers", type=int, default=16)
-    parser.add_argument("--skip-g0", action="store_true", help="Skip live LLM generation for G_0")
+    parser.add_argument("--eval-g0", action="store_true", help="Also run empirical G_0 baseline diagnostic")
     args = parser.parse_args()
 
-    x_train = [r["problem"] for r in json.loads((DATA_DIR / "x_train.json").read_text(encoding="utf-8"))]
-    x_val = [r["problem"] for r in json.loads((DATA_DIR / "x_val.json").read_text(encoding="utf-8"))]
+    train_rows = json.loads((DATA_DIR / "x_train.json").read_text(encoding="utf-8"))
+    val_rows = json.loads((DATA_DIR / "x_val.json").read_text(encoding="utf-8"))
+    x_train = [r["problem"] for r in train_rows]
+    x_val = [r["problem"] for r in val_rows]
     x_dev = x_train + x_val
 
-    # Pre-embed all 50 dev tasks once for fast null & copying audits
     print(f"Embedding {len(x_dev)} dev tasks via configured embedding backend...")
     dev_embs = embed_texts(x_dev)
     emb_map = {text: dev_embs[i] for i, text in enumerate(x_dev)}
@@ -58,44 +68,71 @@ def main():
                 emb_map[t] = v
         return np.vstack([emb_map[t] for t in texts])
 
-    # 1. Null calibration check (real vs. real across all 3 tests)
-    print(f"=== Audit 1: Null Calibration ({args.n_null_trials} random splits of X_dev: 15 ref / 17 A / 18 B) ===")
+    # 1. Null calibration
+    print(f"=== Audit 1: Null Calibration ({args.n_null_trials} splits of X_dev: 15 ref / 17 A / 18 B) ===")
     null_p_globals = []
     for trial in range(args.n_null_trials):
         rng = random.Random(100 + trial)
         shuffled = list(x_dev)
         rng.shuffle(shuffled)
-        ref = shuffled[:15]
-        grp_a = shuffled[15:32]
-        grp_b = shuffled[32:]
-        suite = build_foundation_suite(embed_fn=cached_embed)
-        res = run_suite_permutation_test(suite, grp_a, grp_b, ref, n_perms=args.n_perms, seed=trial)
+        res = run_suite_permutation_test(
+            build_foundation_suite(embed_fn=cached_embed),
+            shuffled[15:32],
+            shuffled[32:],
+            shuffled[:15],
+            n_perms=args.n_perms,
+            seed=trial,
+        )
         null_p_globals.append(res.p_global)
 
     n_rej_10 = sum(1 for p in null_p_globals if p < 0.10)
-    n_rej_05 = sum(1 for p in null_p_globals if p < 0.05)
     print(f"  mean(p_global) = {np.mean(null_p_globals):.3f} (expected ~0.50)")
     print(f"  rejections @ 0.10: {n_rej_10}/{args.n_null_trials} (expected ~{0.10 * args.n_null_trials:.1f})")
-    print(f"  rejections @ 0.05: {n_rej_05}/{args.n_null_trials} (expected ~{0.05 * args.n_null_trials:.1f})")
     null_ok = n_rej_10 <= max(5, int(0.30 * args.n_null_trials))
-    print(f"  STATUS: {'PASS' if null_ok else 'WARNING (check calibration)'}\n")
+    print(f"  STATUS: {'PASS' if null_ok else 'WARNING'}\n")
 
-    # 2. Copying check: G_copy = Uniform(X_train)
-    print(f"=== Audit 2: Copying Check (G_copy = Uniform(X_train), n_synth={args.n_synth} vs X_val) ===")
+    # 2. Per-test sensitivity matrix on 3 controlled defects
+    print(f"=== Audit 2: Per-Test Sensitivity Matrix (n_synth={args.n_synth} vs X_val) ===")
     rng = random.Random(7)
-    x_copy = [rng.choice(x_train) for _ in range(args.n_synth)]
-    suite = build_foundation_suite(embed_fn=cached_embed)
-    res_copy = run_suite_permutation_test(suite, x_copy, x_val, x_train, n_perms=args.n_perms, seed=42)
-    print(f"  p_global = {res_copy.p_global:.4f}")
-    for s in res_copy.stats:
-        print(f"    {s['name']:<24} obs={s['observed']:<10.5f} p={s['p_value']:.4f}")
-    copy_ok = res_copy.p_global <= 0.01
-    print(f"  STATUS: {'PASS (caught copying)' if copy_ok else 'FAIL (missed copying!)'}\n")
 
-    # 3. Baseline mode-collapse check: G_0
-    g0_ok = True
-    if not args.skip_g0:
-        print(f"=== Audit 3: Baseline Mode-Collapse Check (workspace/generator.py, n_synth={args.n_synth} vs X_val) ===")
+    # Defect A: Exact copying of X_train -> memorization must catch
+    x_copy = [rng.choice(x_train) for _ in range(args.n_synth)]
+    res_copy = run_suite_permutation_test(
+        build_foundation_suite(embed_fn=cached_embed), x_copy, x_val, x_train, n_perms=args.n_perms, seed=42
+    )
+
+    # Defect B: Domain collapse (Finance-only tasks from X_train) -> semantic_distribution must catch
+    fin_tasks = [r["problem"] for r in train_rows if r.get("domain") == "Finance"] or x_train[:3]
+    x_dom = [rng.choice(fin_tasks) for _ in range(args.n_synth)]
+    res_dom = run_suite_permutation_test(
+        build_foundation_suite(embed_fn=cached_embed), x_dom, x_val, x_train, n_perms=args.n_perms, seed=42
+    )
+
+    # Defect C: Length collapse (truncate every task to 25 words) -> length_distribution must catch
+    x_short = [" ".join(rng.choice(x_train).split()[:25]) for _ in range(args.n_synth)]
+    res_len = run_suite_permutation_test(
+        build_foundation_suite(embed_fn=cached_embed), x_short, x_val, x_train, n_perms=args.n_perms, seed=42
+    )
+
+    checks = [
+        ("Exact copying", res_copy, "memorization"),
+        ("Domain collapse", res_dom, "semantic_distribution"),
+        ("Length collapse", res_len, "length_distribution"),
+    ]
+    all_sens_ok = True
+    for label, res, target_stat in checks:
+        p_target = _stat_p(res, target_stat)
+        ok = p_target <= 0.01
+        all_sens_ok = all_sens_ok and ok
+        print(
+            f"  {label:<18} -> target={target_stat:<22} p={p_target:.4f} "
+            f"(p_global={res.p_global:.4f}) [{'PASS' if ok else 'FAIL'}]"
+        )
+    print()
+
+    # 3. Optional empirical G_0 baseline diagnostic (never asserted to fail)
+    if args.eval_g0:
+        print(f"=== Diagnostic: Baseline G_0 (workspace/generator.py, n_synth={args.n_synth} vs X_val) ===")
         x_g0 = sample_isolated(
             gen_path=WORKSPACE_DIR / "generator.py",
             x_train=x_train,
@@ -103,15 +140,15 @@ def main():
             base_seed=5000,
             max_workers=args.max_workers,
         )
-        suite = build_foundation_suite(embed_fn=cached_embed)
-        res_g0 = run_suite_permutation_test(suite, x_g0, x_val, x_train, n_perms=args.n_perms, seed=42)
+        res_g0 = run_suite_permutation_test(
+            build_foundation_suite(embed_fn=cached_embed), x_g0, x_val, x_train, n_perms=args.n_perms, seed=42
+        )
         print(f"  p_global = {res_g0.p_global:.4f}")
         for s in res_g0.stats:
-            print(f"    {s['name']:<24} obs={s['observed']:<10.5f} p={s['p_value']:.4f}")
-        g0_ok = res_g0.p_global <= 0.01
-        print(f"  STATUS: {'PASS (caught G_0)' if g0_ok else 'FAIL (missed G_0!)'}\n")
+            print(f"    {s['name']:<24} ED={s['observed']:<10.5f} p={s['p_value']:.4f}")
+        print()
 
-    if not (null_ok and copy_ok and g0_ok):
+    if not (null_ok and all_sens_ok):
         sys.exit(1)
     print("All pre-flight audits PASSED.")
 

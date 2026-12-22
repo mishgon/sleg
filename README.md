@@ -4,10 +4,10 @@ Minimal, hard-firewalled framework for autonomously optimizing a synthetic agent
 
 ## Architecture
 
-- **Foundation Suite $\mathcal{F}_0$ (`src/stats.py`, `src/perm_test.py`):** 3 orthogonal, exact permutation tests aggregated via **Westfall-Young rank-based min-$p$ (`p_global`)** ($B = 1000$):
-  1. `semantic_distribution`: Unbiased U-statistic Energy Distance on L2-normalized pretrained embeddings (`Qwen/Qwen3-Embedding-8B`).
-  2. `memorization`: Two-sided mean difference of nearest-neighbor cosine similarity to `X_train`.
-  3. `length_distribution`: Unbiased 1D Energy Distance on `word_count`.
+- **Foundation Suite $\mathcal{F}_0$ (`src/stats.py`, `src/perm_test.py`):** 3 complementary **Energy Distance** tests on feature maps $f: X \to \mathbb{R}^d$, aggregated via **Westfall-Young rank-based min-$p$ (`p_global`)** ($B = 1000$):
+  1. `semantic_distribution`: $f(x) = \text{Embed}(x) \in \mathbb{R}^D$ (`Qwen/Qwen3-Embedding-8B`, L2-normalized).
+  2. `memorization`: $f(x) = \max_{t \in X_{\text{train}}} \cos(\text{Embed}(x), \text{Embed}(t)) \in \mathbb{R}^1$ (1D Energy Distance).
+  3. `length_distribution`: $f(x) = \text{word\_count}(x) \in \mathbb{R}^1$ (1D Energy Distance).
 - **Hard Firewall (`scripts/eval_server.py` + `workspace/eval.py`):**
   - `data/x_val.json` and `data/draco_test_locked.json` live strictly outside `workspace/`.
   - `eval_server.py` executes `workspace/generator.py` in an isolated subprocess that receives only `x_train` via stdin, enforces the `max_evals` budget server-side, logs every eval + `generator.py` snapshot to `data/eval_log.jsonl`, and tracks the best generator in `data/best_generator.py`.

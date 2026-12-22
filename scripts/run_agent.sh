@@ -12,10 +12,14 @@ AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
 AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
 AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-60}"
 
+# Materialize workspace/llm.py from single source of truth (src/llm.py)
+chmod u+w "$WORKSPACE/llm.py" 2>/dev/null || true
+cp "$ROOT/src/llm.py" "$WORKSPACE/llm.py"
+
 # Ensure immutable workspace files are read-only
 chmod 444 "$WORKSPACE/dataset_spec.md" "$WORKSPACE/x_train.json" "$WORKSPACE/metrics_spec.md" "$WORKSPACE/eval.py" "$WORKSPACE/llm.py"
 
-# Start hard-firewall eval server outside workspace/
+# Start eval server outside workspace/
 python3 "$ROOT/scripts/eval_server.py" \
   --port "$EVAL_PORT" \
   --n-synth "$EVAL_N_SYNTH" \
@@ -31,13 +35,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Wait for eval_server health
+# Wait for eval_server health; fail fast if it never comes up
+READY=0
 for _ in $(seq 1 30); do
   if curl -sf "http://127.0.0.1:${EVAL_PORT}/health" >/dev/null; then
+    READY=1
     break
   fi
   sleep 0.5
 done
+if [ "$READY" -ne 1 ]; then
+  echo "ERROR: eval_server did not become healthy on port ${EVAL_PORT}" >&2
+  exit 1
+fi
 
 PROMPT="Task: Edit ./generator.py to generate i.i.d. synthetic tasks from the same distribution as the DRACO dataset described in ./dataset_spec.md and sampled in ./x_train.json (25 i.i.d. tasks).
 
@@ -46,12 +56,12 @@ Contract:
 - Use Python stdlib and call_llm(...) from ./llm.py.
 
 Goal:
-- Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the 3 permutation tests specified in ./metrics_spec.md, aggregated into an exact global p-value (p_global).
+- Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the 3 permutation tests specified in ./metrics_spec.md, aggregated into a global p-value (p_global).
 - Achieve p_global >= 0.10.
 
 Firewall & Budget:
 - Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, x_train.json, dataset_spec.md, or metrics_spec.md.
-- You have at most ${EVAL_MAX_EVALS} calls to 'python3 eval.py' (enforced by the server). Stop once p_global >= 0.10 and leave the best-performing generator in ./generator.py."
+- You have at most ${EVAL_MAX_EVALS} successful calls to 'python3 eval.py' (enforced by the server). Stop once p_global >= 0.10 and leave the best-performing generator in ./generator.py."
 
 echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="
 grok -m "$AGENT_MODEL" \
@@ -63,10 +73,16 @@ grok -m "$AGENT_MODEL" \
   --max-turns "$AGENT_MAX_TURNS" \
   -p "$PROMPT"
 
+BEST_GEN="$ROOT/data/best_generator.py"
+if [ ! -f "$BEST_GEN" ]; then
+  BEST_GEN="$WORKSPACE/generator.py"
+fi
+
 echo ""
-echo "=== Final High-Power Verification (n_synth=100) + Phase 2 Critic Sample ==="
+echo "=== Validation Confirmation on X_val (n_synth=100, gen=$BEST_GEN) + Phase 2 Critic Sample ==="
 python3 "$ROOT/scripts/eval_server.py" \
   --run-once \
+  --gen-path "$BEST_GEN" \
   --n-synth 100 \
   --max-workers "$EVAL_MAX_WORKERS" \
   --save-critic-sample "$ROOT/data/final_synth_critic.json"
