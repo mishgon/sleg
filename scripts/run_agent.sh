@@ -14,7 +14,8 @@ AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-60}"
 
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_DIR="$ROOT/data/runs/$RUN_ID"
-mkdir -p "$RUN_DIR"
+mkdir -p "$ROOT/data/runs"
+mkdir "$RUN_DIR"
 
 # Start every run from the immutable G_0 baseline and single-source-of-truth llm.py
 chmod u+w "$WORKSPACE/llm.py" 2>/dev/null || true
@@ -94,4 +95,5 @@ python3 "$ROOT/scripts/eval_server.py" \
   --gen-path "$BEST_GEN" \
   --n-synth 100 \
   --max-workers "$EVAL_MAX_WORKERS" \
-  --save-critic-sample "$RUN_DIR/final_synth_critic.json"
+  --save-critic-sample "$RUN_DIR/final_synth_critic.json" \
+  | tee "$RUN_DIR/validation_confirmation.json"
