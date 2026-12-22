@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Hard-firewall evaluation server for Phase 1.
+
+Security & statistical guarantees:
+  - Holds X_val strictly outside workspace/ (never visible to the agent).
+  - Executes workspace/generator.py inside an isolated subprocess that receives ONLY
+    x_train via stdin and returns ONLY generated task strings via stdout.
+  - Controls seed, n_synth, and max_evals strictly server-side.
+  - Computes exact joint permutation tests + Westfall-Young min-p (`p_global`) on F_0.
+  - Logs every eval + generator.py snapshot to data/eval_log.jsonl and tracks the best
+    generator automatically in data/best_generator.py.
+
+Can also be invoked with `--run-once --n-synth 100` for standalone verification.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from perm_test import run_suite_permutation_test
+from stats import build_foundation_suite
+
+DATA_DIR = ROOT / "data"
+WORKSPACE_DIR = ROOT / "workspace"
+LOG_FILE = DATA_DIR / "eval_log.jsonl"
+BEST_GEN_FILE = DATA_DIR / "best_generator.py"
+
+# Runs inside a separate subprocess with cwd=workspace/ so generator.py can NEVER
+# inspect eval_server.py memory or X_val.
+_WORKER_SCRIPT = r"""
+import importlib.util, json, sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+payload = json.loads(sys.stdin.read())
+gen_path = Path(payload["gen_path"])
+x_train = payload["x_train"]
+n = int(payload["n"])
+base_seed = int(payload["base_seed"])
+max_workers = int(payload["max_workers"])
+
+spec = importlib.util.spec_from_file_location("candidate_generator", str(gen_path))
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"Could not load {gen_path}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+if not hasattr(mod, "generate_one"):
+    raise RuntimeError("generator.py must define generate_one(x_train: list[str], seed: int) -> str")
+
+results = [""] * n
+with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    futs = {pool.submit(mod.generate_one, x_train, base_seed + i): i for i in range(n)}
+    for fut in as_completed(futs):
+        idx = futs[fut]
+        out = fut.result()
+        if not isinstance(out, str) or not out.strip():
+            raise RuntimeError(f"generate_one returned empty/non-string for seed {base_seed + idx}")
+        results[idx] = out.strip()
+
+print(json.dumps(results, ensure_ascii=False))
+"""
+
+
+def sample_isolated(
+    gen_path: Path,
+    x_train: List[str],
+    n: int,
+    base_seed: int,
+    max_workers: int,
+    timeout: int = 900,
+) -> List[str]:
+    """Generate n independent tasks by running generator.py in an isolated subprocess."""
+    payload = json.dumps(
+        {
+            "gen_path": str(gen_path.resolve()),
+            "x_train": x_train,
+            "n": n,
+            "base_seed": base_seed,
+            "max_workers": max_workers,
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", _WORKER_SCRIPT],
+        input=payload,
+        capture_output=True,
+        text=True,
+        cwd=str(WORKSPACE_DIR),
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Generator subprocess failed:\n{proc.stderr.strip()}")
+    # Parse the last non-empty JSON line in case generator printed debug output
+    stdout_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    if not stdout_lines:
+        raise RuntimeError("Generator subprocess produced no output")
+    return json.loads(stdout_lines[-1])
+
+
+def evaluate_once(
+    gen_path: Path,
+    x_train: List[str],
+    x_val: List[str],
+    n_synth: int,
+    base_seed: int,
+    n_perms: int,
+    max_workers: int,
+    alpha: float = 0.10,
+) -> Tuple[Dict[str, Any], List[str]]:
+    t0 = time.time()
+    x_synth = sample_isolated(
+        gen_path=gen_path,
+        x_train=x_train,
+        n=n_synth,
+        base_seed=base_seed,
+        max_workers=max_workers,
+    )
+    suite = build_foundation_suite()
+    res = run_suite_permutation_test(
+        suite=suite,
+        x_synth=x_synth,
+        x_val=x_val,
+        x_train=x_train,
+        n_perms=n_perms,
+        seed=42,
+        alpha=alpha,
+    )
+    elapsed = round(time.time() - t0, 1)
+    report = {
+        "seed": base_seed,
+        "n_synth": res.n_synth,
+        "n_val": res.n_val,
+        "n_perms": res.n_perms,
+        "elapsed_sec": elapsed,
+        "p_global": res.p_global,
+        "min_p": res.min_p,
+        "passed_global": res.p_global >= alpha,
+        "stats": res.stats,
+    }
+    return report, x_synth
+
+
+class EvalState:
+    def __init__(
+        self,
+        gen_path: Path,
+        x_train: List[str],
+        x_val: List[str],
+        n_synth: int,
+        n_perms: int,
+        max_workers: int,
+        max_evals: int,
+        alpha: float,
+    ):
+        self.gen_path = gen_path
+        self.x_train = x_train
+        self.x_val = x_val
+        self.n_synth = n_synth
+        self.n_perms = n_perms
+        self.max_workers = max_workers
+        self.max_evals = max_evals
+        self.alpha = alpha
+        self.lock = threading.Lock()
+        self.eval_count = 0
+        self.best_p_global = -1.0
+
+    def handle_eval(self) -> Tuple[int, Dict[str, Any]]:
+        with self.lock:
+            if self.eval_count >= self.max_evals:
+                return 429, {
+                    "error": f"Eval budget exhausted ({self.eval_count}/{self.max_evals}). Stop and leave your best generator in ./generator.py."
+                }
+            self.eval_count += 1
+            idx = self.eval_count
+            base_seed = 10000 + idx * 1000
+            gen_code = self.gen_path.read_text(encoding="utf-8")
+
+            try:
+                report, _ = evaluate_once(
+                    gen_path=self.gen_path,
+                    x_train=self.x_train,
+                    x_val=self.x_val,
+                    n_synth=self.n_synth,
+                    base_seed=base_seed,
+                    n_perms=self.n_perms,
+                    max_workers=self.max_workers,
+                    alpha=self.alpha,
+                )
+            except Exception as exc:
+                return 500, {"error": str(exc), "eval_index": idx, "max_evals": self.max_evals}
+
+            report["eval_index"] = idx
+            report["max_evals"] = self.max_evals
+
+            # External crash-resilient log
+            log_entry = {
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "eval_index": idx,
+                "report": report,
+                "generator_code": gen_code,
+            }
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(log_entry) + "\n")
+
+            if report["p_global"] > self.best_p_global:
+                self.best_p_global = report["p_global"]
+                BEST_GEN_FILE.write_text(gen_code, encoding="utf-8")
+
+            # Return only the firewall-safe report (no X_val, no X'_synth, no raw distances)
+            public_report = {
+                "eval_index": idx,
+                "max_evals": self.max_evals,
+                "seed": report["seed"],
+                "n_synth": report["n_synth"],
+                "n_val": report["n_val"],
+                "elapsed_sec": report["elapsed_sec"],
+                "p_global": report["p_global"],
+                "passed_global": report["passed_global"],
+                "stats": [
+                    {
+                        "name": s["name"],
+                        "p_value": s["p_value"],
+                        "passed": s["passed"],
+                    }
+                    for s in report["stats"]
+                ],
+            }
+            return 200, public_report
+
+
+def make_handler(state: EvalState):
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: Dict[str, Any]):
+            body = json.dumps(payload, indent=2).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {"status": "ok", "eval_count": state.eval_count, "max_evals": state.max_evals})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path == "/eval":
+                code, payload = state.handle_eval()
+                self._send(code, payload)
+            else:
+                self._send(404, {"error": "not found"})
+
+        def log_message(self, fmt, *args):
+            print(f"[eval_server] {fmt % args}", flush=True)
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hard-firewall evaluation server for Phase 1.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("EVAL_SERVER_PORT", "8765")))
+    parser.add_argument("--gen-path", default=str(WORKSPACE_DIR / "generator.py"))
+    parser.add_argument("--n-synth", type=int, default=int(os.environ.get("EVAL_N_SYNTH", "50")))
+    parser.add_argument("--n-perms", type=int, default=1000)
+    parser.add_argument("--max-workers", type=int, default=int(os.environ.get("EVAL_MAX_WORKERS", "16")))
+    parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "6")))
+    parser.add_argument("--alpha", type=float, default=0.10)
+    parser.add_argument("--run-once", action="store_true", help="Run a single evaluation and exit")
+    parser.add_argument("--seed", type=int, default=90000, help="Base seed for --run-once")
+    parser.add_argument("--save-critic-sample", default="", help="Optional path to save a separate inspection batch")
+    args = parser.parse_args()
+
+    x_train = [r["problem"] for r in json.loads((DATA_DIR / "x_train.json").read_text(encoding="utf-8"))]
+    x_val = [r["problem"] for r in json.loads((DATA_DIR / "x_val.json").read_text(encoding="utf-8"))]
+    gen_path = Path(args.gen_path)
+
+    if args.run_once:
+        report, _ = evaluate_once(
+            gen_path=gen_path,
+            x_train=x_train,
+            x_val=x_val,
+            n_synth=args.n_synth,
+            base_seed=args.seed,
+            n_perms=args.n_perms,
+            max_workers=args.max_workers,
+            alpha=args.alpha,
+        )
+        print(json.dumps(report, indent=2))
+        if args.save_critic_sample:
+            critic_tasks = sample_isolated(
+                gen_path=gen_path,
+                x_train=x_train,
+                n=len(x_train),
+                base_seed=args.seed + 50000,
+                max_workers=args.max_workers,
+            )
+            out = Path(args.save_critic_sample)
+            out.write_text(json.dumps(critic_tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"Saved {len(critic_tasks)} independent Phase-2 inspection tasks -> {out}", file=sys.stderr)
+        return
+
+    state = EvalState(
+        gen_path=gen_path,
+        x_train=x_train,
+        x_val=x_val,
+        n_synth=args.n_synth,
+        n_perms=args.n_perms,
+        max_workers=args.max_workers,
+        max_evals=args.max_evals,
+        alpha=args.alpha,
+    )
+    server = HTTPServer((args.host, args.port), make_handler(state))
+    print(
+        f"[eval_server] Listening on http://{args.host}:{args.port} "
+        f"(n_synth={args.n_synth}, n_val={len(x_val)}, max_evals={args.max_evals}, max_workers={args.max_workers})",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,154 @@
+"""Unified single-turn LLM client supporting local vLLM/OpenAI servers and the `grok` CLI.
+
+Configuration via environment variables:
+  LLM_BACKEND          : "openai" (default if LLM_BASE_URL is set) or "grok" (default otherwise)
+  LLM_BASE_URL         : OpenAI-compatible base URL, e.g. http://127.0.0.1:8000/v1 (for vLLM/SGLang)
+  LLM_MODEL            : Model ID for OpenAI backend (e.g. Qwen/Qwen3-235B-A22B-Instruct-2507)
+  LLM_API_KEY          : API key for OpenAI backend (default: "EMPTY" for local vLLM)
+  GROK_MODEL           : Model ID for grok CLI backend (default: "grok-4.7")
+  GROK_REASONING_EFFORT: Reasoning effort for grok CLI (default: "low")
+"""
+
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from typing import Optional
+
+
+def _call_openai_compat(
+    prompt: str,
+    system_prompt: Optional[str] = None,
+    temperature: float = 0.9,
+    max_tokens: int = 2048,
+    timeout: int = 120,
+    max_retries: int = 5,
+) -> str:
+    base_url = os.environ["LLM_BASE_URL"].rstrip("/")
+    model = os.environ.get("LLM_MODEL", "default")
+    api_key = os.environ.get("LLM_API_KEY", "EMPTY")
+
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
+
+    payload = json.dumps(
+        {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+    ).encode("utf-8")
+
+    url = f"{base_url}/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries):
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            content = data["choices"][0]["message"]["content"]
+            if content is None:
+                raise RuntimeError("Empty content in chat completion response")
+            return content.strip()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt + 1 < max_retries:
+                time.sleep(2 * (2**attempt))
+                continue
+            raise RuntimeError(f"OpenAI-compatible LLM request failed: {exc}") from exc
+    raise RuntimeError(f"LLM request failed after retries: {last_err}")
+
+
+def _call_grok_cli(
+    prompt: str,
+    system_prompt: Optional[str] = None,
+    model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+    timeout: int = 120,
+    max_retries: int = 5,
+) -> str:
+    model = model or os.environ.get("GROK_MODEL", "grok-4.7")
+    reasoning_effort = reasoning_effort or os.environ.get("GROK_REASONING_EFFORT", "low")
+
+    cmd = [
+        "grok",
+        "-m",
+        model,
+        "--reasoning-effort",
+        reasoning_effort,
+        "--no-memory",
+        "--disable-web-search",
+        "--tools",
+        "",
+        "--output-format",
+        "plain",
+    ]
+    if system_prompt:
+        cmd.extend(["--system-prompt", system_prompt])
+    cmd.extend(["-p", prompt])
+
+    for attempt in range(max_retries):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            if attempt + 1 < max_retries:
+                time.sleep(3 * (2**attempt))
+                continue
+            raise RuntimeError(f"grok CLI timed out after {timeout}s") from exc
+
+        if proc.returncode == 0:
+            lines = [
+                line
+                for line in proc.stdout.splitlines()
+                if not line.startswith("Hooks loaded with ")
+                and not line.startswith("grok: couldn't check")
+            ]
+            return "\n".join(lines).strip()
+
+        err = proc.stderr.strip()
+        retryable = any(tok in err for tok in ("Rate limit", "Connection", "timeout", "503", "502"))
+        if retryable and attempt + 1 < max_retries:
+            time.sleep(5 * (2**attempt))
+            continue
+        raise RuntimeError(f"grok CLI failed (code {proc.returncode}): {err}")
+
+    raise RuntimeError("grok CLI failed after retries")
+
+
+def call_llm(
+    prompt: str,
+    system_prompt: Optional[str] = None,
+    temperature: float = 0.9,
+    max_tokens: int = 2048,
+    timeout: int = 120,
+) -> str:
+    """Run one independent single-turn LLM call using the configured backend."""
+    backend = os.environ.get("LLM_BACKEND")
+    if not backend:
+        backend = "openai" if os.environ.get("LLM_BASE_URL") else "grok"
+
+    if backend == "openai":
+        return _call_openai_compat(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+        )
+    if backend == "grok":
+        return _call_grok_cli(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            timeout=timeout,
+        )
+    raise ValueError(f"Unknown LLM_BACKEND: {backend!r} (expected 'openai' or 'grok')")

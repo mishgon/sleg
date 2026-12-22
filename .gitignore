@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.DS_Store
+data/eval_log.jsonl
+data/best_generator.py
+data/final_synth_critic.json
