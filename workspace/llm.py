@@ -9,14 +9,39 @@ Configuration via environment variables:
   GROK_REASONING_EFFORT: Reasoning effort for grok CLI (default: "low")
 """
 
+import email.utils
 import json
+import math
 import os
 import random
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from typing import Optional
+
+
+def _compute_retry_delay(attempt: int, retry_after: Optional[str] = None, max_delay: float = 60.0) -> float:
+    """Compute non-negative retry delay (seconds) supporting numeric and HTTP-date Retry-After."""
+    base = min(max_delay, 2.0 * (2**attempt))
+    if retry_after:
+        val = retry_after.strip()
+        try:
+            sec = float(val)
+            if math.isfinite(sec) and sec >= 0.0:
+                return min(max_delay, sec) + random.uniform(0.0, 2.0)
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(val)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                sec = (dt - datetime.now(timezone.utc)).total_seconds()
+                if math.isfinite(sec) and sec >= 0.0:
+                    return min(max_delay, sec) + random.uniform(0.0, 2.0)
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return base + random.uniform(0.0, 2.0)
 
 
 def _call_openai_compat(
@@ -58,7 +83,16 @@ def _call_openai_compat(
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"].get("content")
+            if isinstance(data, dict) and data.get("error"):
+                raise RuntimeError(f"API error in 200 response for model={model!r}: {data['error']}")
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list) or not choices:
+                raise RuntimeError(f"Empty/missing choices for model={model!r}: {str(data)[:300]}")
+            choice = choices[0]
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError(f"Truncated response (finish_reason='length') for model={model!r}")
+            msg = choice.get("message") or {}
+            content = msg.get("content")
             if not isinstance(content, str) or not content.strip():
                 raise RuntimeError(f"Empty content in chat completion response for model={model!r}")
             return content.strip()
@@ -68,17 +102,13 @@ def _call_openai_compat(
             retryable = exc.code in (408, 429) or exc.code >= 500
             if retryable and attempt + 1 < max_retries:
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                try:
-                    delay = float(retry_after) if retry_after else 2.0 * (2**attempt)
-                except ValueError:
-                    delay = 2.0 * (2**attempt)
-                time.sleep(delay + random.uniform(0.0, 2.0))
+                time.sleep(_compute_retry_delay(attempt, retry_after))
                 continue
             raise last_err from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = exc
             if attempt + 1 < max_retries:
-                time.sleep(2.0 * (2**attempt) + random.uniform(0.0, 2.0))
+                time.sleep(_compute_retry_delay(attempt))
                 continue
             raise RuntimeError(f"OpenAI-compatible LLM request failed for model={model!r}: {exc}") from exc
     raise RuntimeError(f"LLM request failed after retries: {last_err}")
@@ -143,10 +173,11 @@ def _call_grok_cli(
 def call_llm(
     prompt: str,
     system_prompt: Optional[str] = None,
-    model: Optional[str] = None,
     temperature: float = 0.9,
     max_tokens: int = 2048,
     timeout: int = 120,
+    *,
+    model: Optional[str] = None,
 ) -> str:
     """Run one independent single-turn LLM call using the configured backend."""
     backend = os.environ.get("LLM_BACKEND")
