@@ -31,20 +31,31 @@ CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-Embedding-8B \
 *(Alternatively, omit `EMBED_BASE_URL` and install `sentence-transformers` to load `Qwen/Qwen3-Embedding-8B` in-process.)*
 
 ### 3. Choose the generator LLM backend
-**Option A — Local open-weight model on H200s via vLLM (fastest, zero rate limits):**
+**Option A — OpenRouter (lets the agent try or mix multiple generator models):**
 ```bash
-# Example: serve Qwen3-32B (1 GPU) or Qwen3-235B-A22B-Instruct-2507 (4 GPUs)
-CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-32B --port 8000
+export EMBED_BASE_URL="http://127.0.0.1:8001/v1"
+export EMBED_MODEL="Qwen/Qwen3-Embedding-8B"
+export LLM_BACKEND="openai"
+export LLM_BASE_URL="https://openrouter.ai/api/v1"
+export LLM_API_KEY="$OPENROUTER_API_KEY"
+export LLM_MODEL="x-ai/grok-4.7"   # default model if generator.py omits model=...
+export EVAL_MAX_WORKERS=16
+```
+
+**Option B — Local open-weight model on H200s via vLLM (fastest, zero rate limits):**
+```bash
+# Example: serve Qwen4-35B or DeepSeek-V4 / GLM-5.3 on H200s
+CUDA_VISIBLE_DEVICES=1 vllm serve <hf-model-id> --port 8000
 
 export EMBED_BASE_URL="http://127.0.0.1:8001/v1"
 export EMBED_MODEL="Qwen/Qwen3-Embedding-8B"
 export LLM_BACKEND="openai"
 export LLM_BASE_URL="http://127.0.0.1:8000/v1"
-export LLM_MODEL="Qwen/Qwen3-32B"
+export LLM_MODEL="<hf-model-id>"
 export EVAL_MAX_WORKERS=16
 ```
 
-**Option B — Grok 4.7 (`low` reasoning) via `grok` CLI:**
+**Option C — Grok 4.7 (`low` reasoning) via `grok` CLI:**
 ```bash
 export EMBED_BASE_URL="http://127.0.0.1:8001/v1"
 export EMBED_MODEL="Qwen/Qwen3-Embedding-8B"

@@ -21,13 +21,14 @@ from typing import Optional
 def _call_openai_compat(
     prompt: str,
     system_prompt: Optional[str] = None,
+    model: Optional[str] = None,
     temperature: float = 0.9,
     max_tokens: int = 2048,
     timeout: int = 120,
     max_retries: int = 5,
 ) -> str:
     base_url = os.environ["LLM_BASE_URL"].rstrip("/")
-    model = os.environ.get("LLM_MODEL", "default")
+    model = model or os.environ.get("LLM_MODEL", "default")
     api_key = os.environ.get("LLM_API_KEY", "EMPTY")
 
     messages = []
@@ -128,6 +129,7 @@ def _call_grok_cli(
 def call_llm(
     prompt: str,
     system_prompt: Optional[str] = None,
+    model: Optional[str] = None,
     temperature: float = 0.9,
     max_tokens: int = 2048,
     timeout: int = 120,
@@ -141,6 +143,7 @@ def call_llm(
         return _call_openai_compat(
             prompt=prompt,
             system_prompt=system_prompt,
+            model=model,
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
@@ -149,6 +152,7 @@ def call_llm(
         return _call_grok_cli(
             prompt=prompt,
             system_prompt=system_prompt,
+            model=model,
             timeout=timeout,
         )
     raise ValueError(f"Unknown LLM_BACKEND: {backend!r} (expected 'openai' or 'grok')")
