@@ -22,25 +22,26 @@ from datetime import datetime, timezone
 from typing import Optional
 
 
-def _compute_retry_delay(attempt: int, retry_after: Optional[str] = None, max_delay: float = 60.0) -> float:
-    """Compute non-negative retry delay (seconds) supporting numeric and HTTP-date Retry-After."""
+def _compute_retry_delay(attempt: int, retry_after: Optional[str] = None, max_delay: float = 60.0) -> Optional[float]:
+    """Compute non-negative retry delay (seconds), or None if server Retry-After exceeds max_delay."""
     base = min(max_delay, 2.0 * (2**attempt))
     if retry_after:
         val = retry_after.strip()
+        sec: Optional[float] = None
         try:
             sec = float(val)
-            if math.isfinite(sec) and sec >= 0.0:
-                return min(max_delay, sec) + random.uniform(0.0, 2.0)
         except ValueError:
             try:
                 dt = email.utils.parsedate_to_datetime(val)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
                 sec = (dt - datetime.now(timezone.utc)).total_seconds()
-                if math.isfinite(sec) and sec >= 0.0:
-                    return min(max_delay, sec) + random.uniform(0.0, 2.0)
             except (TypeError, ValueError, OverflowError):
-                pass
+                sec = None
+        if sec is not None and math.isfinite(sec) and sec >= 0.0:
+            if sec > max_delay:
+                return None
+            return sec + random.uniform(0.0, 2.0)
     return base + random.uniform(0.0, 2.0)
 
 
@@ -89,9 +90,13 @@ def _call_openai_compat(
             if not isinstance(choices, list) or not choices:
                 raise RuntimeError(f"Empty/missing choices for model={model!r}: {str(data)[:300]}")
             choice = choices[0]
+            if not isinstance(choice, dict):
+                raise RuntimeError(f"Malformed choice for model={model!r}: {choice!r}")
             if choice.get("finish_reason") == "length":
                 raise RuntimeError(f"Truncated response (finish_reason='length') for model={model!r}")
-            msg = choice.get("message") or {}
+            msg = choice.get("message")
+            if not isinstance(msg, dict):
+                raise RuntimeError(f"Malformed message for model={model!r}: {msg!r}")
             content = msg.get("content")
             if not isinstance(content, str) or not content.strip():
                 raise RuntimeError(f"Empty content in chat completion response for model={model!r}")
@@ -102,7 +107,12 @@ def _call_openai_compat(
             retryable = exc.code in (408, 429) or exc.code >= 500
             if retryable and attempt + 1 < max_retries:
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                time.sleep(_compute_retry_delay(attempt, retry_after))
+                delay = _compute_retry_delay(attempt, retry_after)
+                if delay is None:
+                    raise RuntimeError(
+                        f"HTTP {exc.code} for model={model!r}: Retry-After ({retry_after!r}) exceeds max_delay"
+                    ) from exc
+                time.sleep(delay)
                 continue
             raise last_err from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
