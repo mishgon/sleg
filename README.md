@@ -1,13 +1,13 @@
 # Synthetic Task Distribution Matching (Phase 1)
 
-Minimal, hard-firewalled framework for autonomously optimizing a synthetic agentic task generator (`workspace/generator.py`) so its outputs are statistically indistinguishable from held-out real tasks (`X_val`), conditioned on `X_train`.
+Minimal, isolated-evaluator framework for autonomously optimizing a synthetic agentic task generator (`workspace/generator.py`) so its outputs are statistically indistinguishable from held-out real tasks (`X_val`), conditioned on `X_train`.
 
 ## Architecture
 
-- **Foundation Suite $\mathcal{F}_0$ (`src/stats.py`, `src/perm_test.py`):** 3 complementary **Energy Distance** tests on feature maps $f: X \to \mathbb{R}^d$, aggregated via **Westfall-Young rank-based min-$p$ (`p_global`)** ($B = 1000$):
+- **Foundation Suite $\mathcal{F}_0$ (`src/stats.py`, `src/perm_test.py`):** 3 complementary **Energy Distance** tests on feature maps $f: X \to \mathbb{R}^d$, aggregated via **Westfall-Young rank-based min-p (`p_global`)** ($B = 1000$):
   1. `semantic_distribution`: $f(x) = \text{Embed}(x) \in \mathbb{R}^D$ (`Qwen/Qwen3-Embedding-8B`, L2-normalized).
   2. `memorization`: $f(x) = \max_{t \in X_{\text{train}}} \cos(\text{Embed}(x), \text{Embed}(t)) \in \mathbb{R}^1$ (1D Energy Distance).
-  3. `length_distribution`: $f(x) = \text{word\_count}(x) \in \mathbb{R}^1$ (1D Energy Distance).
+  3. `length_distribution`: $f(x) = \text{wordcount}(x) \in \mathbb{R}^1$ (1D Energy Distance).
 - **Isolated Evaluator (`scripts/eval_server.py` + `workspace/eval.py`):**
   - `data/x_val.json` and `data/draco_test_locked.json` live strictly outside `workspace/` (trusted-server isolation).
   - `eval_server.py` executes `workspace/generator.py` in an isolated subprocess that receives only `x_train` via stdin, enforces `max_evals` server-side, logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py` (with Pareto tie-breaking on raw Energy Distances).
