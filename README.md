@@ -39,7 +39,7 @@ export LLM_BACKEND="openai"
 export LLM_BASE_URL="https://openrouter.ai/api/v1"
 export LLM_API_KEY="$OPENROUTER_API_KEY"
 export LLM_MODEL="x-ai/grok-4.7"   # default model if generator.py omits model=...
-export EVAL_MAX_WORKERS=16
+export EVAL_MAX_WORKERS=8
 ```
 
 **Option B — Local open-weight model on H200s via vLLM (fastest, zero rate limits):**

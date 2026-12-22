@@ -11,6 +11,7 @@ Configuration via environment variables:
 
 import json
 import os
+import random
 import subprocess
 import time
 import urllib.error
@@ -57,16 +58,29 @@ def _call_openai_compat(
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            if content is None:
-                raise RuntimeError("Empty content in chat completion response")
+            content = data["choices"][0]["message"].get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise RuntimeError(f"Empty content in chat completion response for model={model!r}")
             return content.strip()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+            last_err = RuntimeError(f"HTTP {exc.code} for model={model!r}: {body}")
+            retryable = exc.code in (408, 429) or exc.code >= 500
+            if retryable and attempt + 1 < max_retries:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    delay = float(retry_after) if retry_after else 2.0 * (2**attempt)
+                except ValueError:
+                    delay = 2.0 * (2**attempt)
+                time.sleep(delay + random.uniform(0.0, 2.0))
+                continue
+            raise last_err from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = exc
             if attempt + 1 < max_retries:
-                time.sleep(2 * (2**attempt))
+                time.sleep(2.0 * (2**attempt) + random.uniform(0.0, 2.0))
                 continue
-            raise RuntimeError(f"OpenAI-compatible LLM request failed: {exc}") from exc
+            raise RuntimeError(f"OpenAI-compatible LLM request failed for model={model!r}: {exc}") from exc
     raise RuntimeError(f"LLM request failed after retries: {last_err}")
 
 
