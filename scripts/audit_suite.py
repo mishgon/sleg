@@ -116,7 +116,7 @@ def main():
 
     checks = [
         ("Exact copying", res_copy, "memorization"),
-        ("Domain collapse", res_dom, "semantic_distribution"),
+        ("Diversity/domain collapse", res_dom, "semantic_distribution"),
         ("Length collapse", res_len, "length_distribution"),
     ]
     all_sens_ok = True
@@ -132,9 +132,9 @@ def main():
 
     # 3. Optional empirical G_0 baseline diagnostic (never asserted to fail)
     if args.eval_g0:
-        print(f"=== Diagnostic: Baseline G_0 (workspace/generator.py, n_synth={args.n_synth} vs X_val) ===")
+        print(f"=== Diagnostic: Immutable Baseline G_0 (scripts/g0_baseline.py, n_synth={args.n_synth} vs X_val) ===")
         x_g0 = sample_isolated(
-            gen_path=WORKSPACE_DIR / "generator.py",
+            gen_path=ROOT / "scripts" / "g0_baseline.py",
             x_train=x_train,
             n=args.n_synth,
             base_seed=5000,

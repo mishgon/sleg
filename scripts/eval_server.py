@@ -14,6 +14,7 @@ Can also be invoked with `--run-once --n-synth 100` for standalone verification.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -153,6 +154,8 @@ class EvalState:
     def __init__(
         self,
         gen_path: Path,
+        run_dir: Path,
+        run_id: str,
         x_train: List[str],
         x_val: List[str],
         n_synth: int,
@@ -162,6 +165,11 @@ class EvalState:
         alpha: float,
     ):
         self.gen_path = gen_path
+        self.run_dir = run_dir
+        self.run_id = run_id
+        self.log_file = run_dir / "eval_log.jsonl"
+        self.best_gen_file = run_dir / "best_generator.py"
+        self.best_meta_file = run_dir / "best_metadata.json"
         self.x_train = x_train
         self.x_val = x_val
         self.n_synth = n_synth
@@ -170,8 +178,22 @@ class EvalState:
         self.max_evals = max_evals
         self.alpha = alpha
         self.lock = threading.Lock()
+        self.attempt_id = 0
         self.eval_count = 0
         self.best_p_global = -1.0
+        self.best_eds: List[float] = []
+
+    def _is_better(self, p_global: float, eds: List[float]) -> bool:
+        if self.best_p_global < 0.0:
+            return True
+        if p_global > self.best_p_global + 1e-12:
+            return True
+        if abs(p_global - self.best_p_global) <= 1e-12 and self.best_eds:
+            # Pareto tie-breaking on raw Energy Distances (no heuristic scale normalization)
+            no_worse = all(new <= old + 1e-12 for new, old in zip(eds, self.best_eds))
+            strictly_better = any(new < old - 1e-12 for new, old in zip(eds, self.best_eds))
+            return no_worse and strictly_better
+        return False
 
     def handle_eval(self) -> Tuple[int, Dict[str, Any]]:
         with self.lock:
@@ -179,9 +201,12 @@ class EvalState:
                 return 429, {
                     "error": f"Eval budget exhausted ({self.eval_count}/{self.max_evals}). Stop and leave your best generator in ./generator.py."
                 }
-            idx = self.eval_count + 1
-            base_seed = 10000 + idx * 1000
+            self.attempt_id += 1
+            attempt = self.attempt_id
+            next_eval_idx = self.eval_count + 1
+            base_seed = 10000 + attempt * 1000
             gen_code = self.gen_path.read_text(encoding="utf-8")
+            self.run_dir.mkdir(parents=True, exist_ok=True)
 
             try:
                 report, _ = evaluate_once(
@@ -195,46 +220,73 @@ class EvalState:
                     alpha=self.alpha,
                 )
             except Exception as exc:
-                # Log failed attempt without consuming the eval budget
-                DATA_DIR.mkdir(parents=True, exist_ok=True)
-                with open(LOG_FILE, "a", encoding="utf-8") as f:
+                with open(self.log_file, "a", encoding="utf-8") as f:
                     f.write(
                         json.dumps(
                             {
                                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "run_id": self.run_id,
+                                "attempt_id": attempt,
+                                "eval_index": None,
                                 "status": "error",
-                                "eval_index": idx,
                                 "error": str(exc),
                                 "generator_code": gen_code,
                             }
                         )
                         + "\n"
                     )
-                return 500, {"error": str(exc), "eval_index": self.eval_count, "max_evals": self.max_evals}
+                return 500, {
+                    "error": str(exc),
+                    "attempt_id": attempt,
+                    "eval_count": self.eval_count,
+                    "max_evals": self.max_evals,
+                }
 
-            self.eval_count += 1
-            report["eval_index"] = idx
+            self.eval_count = next_eval_idx
+            report["run_id"] = self.run_id
+            report["attempt_id"] = attempt
+            report["eval_index"] = self.eval_count
             report["max_evals"] = self.max_evals
 
-            # External crash-resilient log
+            code_sha256 = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
             log_entry = {
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "run_id": self.run_id,
+                "attempt_id": attempt,
+                "eval_index": self.eval_count,
                 "status": "ok",
-                "eval_index": idx,
+                "generator_sha256": code_sha256,
                 "report": report,
                 "generator_code": gen_code,
             }
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            with open(LOG_FILE, "a", encoding="utf-8") as f:
+            with open(self.log_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(log_entry) + "\n")
 
-            if report["p_global"] > self.best_p_global:
+            eds = [float(s["observed"]) for s in report["stats"]]
+            if self._is_better(report["p_global"], eds):
                 self.best_p_global = report["p_global"]
-                BEST_GEN_FILE.write_text(gen_code, encoding="utf-8")
+                self.best_eds = eds
+                self.best_gen_file.write_text(gen_code, encoding="utf-8")
+                self.best_meta_file.write_text(
+                    json.dumps(
+                        {
+                            "run_id": self.run_id,
+                            "attempt_id": attempt,
+                            "eval_index": self.eval_count,
+                            "generator_sha256": code_sha256,
+                            "p_global": report["p_global"],
+                            "passed_global": report["passed_global"],
+                            "stats": report["stats"],
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
 
-            # Return firewall-safe report (includes raw Energy Distance to break p=0.001 ties)
             public_report = {
-                "eval_index": idx,
+                "run_id": self.run_id,
+                "attempt_id": attempt,
+                "eval_index": self.eval_count,
                 "max_evals": self.max_evals,
                 "seed": report["seed"],
                 "n_synth": report["n_synth"],
@@ -289,6 +341,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("EVAL_SERVER_PORT", "8765")))
     parser.add_argument("--gen-path", default=str(WORKSPACE_DIR / "generator.py"))
+    parser.add_argument("--run-dir", default="", help="Per-run output directory (default: data/runs/<timestamp>)")
     parser.add_argument("--n-synth", type=int, default=int(os.environ.get("EVAL_N_SYNTH", "50")))
     parser.add_argument("--n-perms", type=int, default=1000)
     parser.add_argument("--max-workers", type=int, default=int(os.environ.get("EVAL_MAX_WORKERS", "16")))
@@ -328,8 +381,13 @@ def main():
             print(f"Saved {len(critic_tasks)} independent Phase-2 inspection tasks -> {out}", file=sys.stderr)
         return
 
+    run_id = Path(args.run_dir).name if args.run_dir else time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    run_dir = Path(args.run_dir) if args.run_dir else (DATA_DIR / "runs" / run_id)
+
     state = EvalState(
         gen_path=gen_path,
+        run_dir=run_dir,
+        run_id=run_id,
         x_train=x_train,
         x_val=x_val,
         n_synth=args.n_synth,

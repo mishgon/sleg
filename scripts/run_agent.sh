@@ -12,16 +12,22 @@ AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
 AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
 AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-60}"
 
-# Materialize workspace/llm.py from single source of truth (src/llm.py)
+RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
+RUN_DIR="$ROOT/data/runs/$RUN_ID"
+mkdir -p "$RUN_DIR"
+
+# Start every run from the immutable G_0 baseline and single-source-of-truth llm.py
 chmod u+w "$WORKSPACE/llm.py" 2>/dev/null || true
 cp "$ROOT/src/llm.py" "$WORKSPACE/llm.py"
+cp "$ROOT/scripts/g0_baseline.py" "$WORKSPACE/generator.py"
 
 # Ensure immutable workspace files are read-only
 chmod 444 "$WORKSPACE/dataset_spec.md" "$WORKSPACE/x_train.json" "$WORKSPACE/metrics_spec.md" "$WORKSPACE/eval.py" "$WORKSPACE/llm.py"
 
-# Start eval server outside workspace/
+# Start isolated eval server outside workspace/
 python3 "$ROOT/scripts/eval_server.py" \
   --port "$EVAL_PORT" \
+  --run-dir "$RUN_DIR" \
   --n-synth "$EVAL_N_SYNTH" \
   --max-evals "$EVAL_MAX_EVALS" \
   --max-workers "$EVAL_MAX_WORKERS" &
@@ -73,16 +79,19 @@ grok -m "$AGENT_MODEL" \
   --max-turns "$AGENT_MAX_TURNS" \
   -p "$PROMPT"
 
-BEST_GEN="$ROOT/data/best_generator.py"
+BEST_GEN="$RUN_DIR/best_generator.py"
 if [ ! -f "$BEST_GEN" ]; then
-  BEST_GEN="$WORKSPACE/generator.py"
+  echo ""
+  echo "=== Run $RUN_ID finished with NO successful evaluations; skipping Validation Confirmation. ===" >&2
+  exit 1
 fi
 
 echo ""
-echo "=== Validation Confirmation on X_val (n_synth=100, gen=$BEST_GEN) + Phase 2 Critic Sample ==="
+echo "=== Validation Confirmation on X_val (run=$RUN_ID, n_synth=100) + Phase 2 Critic Sample ==="
+cat "$RUN_DIR/best_metadata.json"
 python3 "$ROOT/scripts/eval_server.py" \
   --run-once \
   --gen-path "$BEST_GEN" \
   --n-synth 100 \
   --max-workers "$EVAL_MAX_WORKERS" \
-  --save-critic-sample "$ROOT/data/final_synth_critic.json"
+  --save-critic-sample "$RUN_DIR/final_synth_critic.json"

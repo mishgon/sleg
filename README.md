@@ -8,9 +8,9 @@ Minimal, hard-firewalled framework for autonomously optimizing a synthetic agent
   1. `semantic_distribution`: $f(x) = \text{Embed}(x) \in \mathbb{R}^D$ (`Qwen/Qwen3-Embedding-8B`, L2-normalized).
   2. `memorization`: $f(x) = \max_{t \in X_{\text{train}}} \cos(\text{Embed}(x), \text{Embed}(t)) \in \mathbb{R}^1$ (1D Energy Distance).
   3. `length_distribution`: $f(x) = \text{word\_count}(x) \in \mathbb{R}^1$ (1D Energy Distance).
-- **Hard Firewall (`scripts/eval_server.py` + `workspace/eval.py`):**
-  - `data/x_val.json` and `data/draco_test_locked.json` live strictly outside `workspace/`.
-  - `eval_server.py` executes `workspace/generator.py` in an isolated subprocess that receives only `x_train` via stdin, enforces the `max_evals` budget server-side, logs every eval + `generator.py` snapshot to `data/eval_log.jsonl`, and tracks the best generator in `data/best_generator.py`.
+- **Isolated Evaluator (`scripts/eval_server.py` + `workspace/eval.py`):**
+  - `data/x_val.json` and `data/draco_test_locked.json` live strictly outside `workspace/` (trusted-server isolation).
+  - `eval_server.py` executes `workspace/generator.py` in an isolated subprocess that receives only `x_train` via stdin, enforces `max_evals` server-side, logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py` (with Pareto tie-breaking on raw Energy Distances).
 - **Minimal Agent Workspace (`workspace/`):** Contains only `dataset_spec.md`, `x_train.json`, `metrics_spec.md` (implementation-agnostic specs), `eval.py`, `llm.py` (all `chmod 444`), and the editable `generator.py`.
 
 ---
@@ -59,19 +59,19 @@ export EVAL_MAX_WORKERS=6
 python3 scripts/prepare_data.py
 ```
 
-### 5. Run the mandatory pre-flight audit on $\mathcal{F}_0$
-Verifies (1) Null calibration on real vs. real splits, (2) Copying rejection (`Uniform(X_train)`), and (3) Baseline `G_0` mode-collapse rejection:
+### 5. Run the pre-flight audit on $\mathcal{F}_0$
+Verifies (1) Null calibration on real vs. real splits, and (2) Per-test sensitivity on controlled defects (copying, diversity/domain collapse, length collapse). Pass `--eval-g0` for an optional empirical baseline diagnostic:
 ```bash
 python3 scripts/audit_suite.py
 ```
 
 ### 6. Run the Phase 1 Optimization Agent (Grok 4.7 `xhigh`)
-Starts `eval_server.py`, runs Grok 4.7 (`--reasoning-effort xhigh`) inside `workspace/` (max 6 evals at `n_synth=50`, target `p_global >= 0.10`), then automatically runs a final high-power `n_synth=100` check and saves 25 fresh inspection tasks to `data/final_synth_critic.json` for Phase 2 semantic review:
+Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `workspace/generator.py` to immutable `scripts/g0_baseline.py`, runs Grok 4.7 (`--reasoning-effort xhigh`) inside `workspace/` (max 6 successful evals at `n_synth=50`, target `p_global >= 0.10`), then runs **Validation Confirmation** (`n_synth=100` on `X_val` using `best_generator.py`) and saves 25 fresh inspection tasks to `data/runs/<run_id>/final_synth_critic.json` for Phase 2 review (`draco_test_locked.json` remains untouched):
 ```bash
 ./scripts/run_agent.sh
 ```
 
-### Outputs
-- `data/eval_log.jsonl` — Full trajectory of every eval (`p_global`, per-test p-values, and full `generator.py` code snapshot).
-- `data/best_generator.py` — Highest `p_global` generator observed during the run.
-- `data/final_synth_critic.json` — 25 fresh synthetic tasks (independent of the test draw) for Phase 2 human/critic inspection.
+### Outputs (per run in `data/runs/<run_id>/`)
+- `eval_log.jsonl` — Full trajectory of every attempt (`attempt_id`, `eval_index`, `p_global`, raw `ED`, per-test p-values, and `generator.py` snapshot).
+- `best_generator.py` & `best_metadata.json` — Selected finalist (`run_id`, `eval_index`, `sha256`, metrics).
+- `final_synth_critic.json` — 25 fresh synthetic tasks (independent of the test draw) for Phase 2 human/critic inspection.
