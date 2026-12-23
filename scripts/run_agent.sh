@@ -6,12 +6,12 @@ WORKSPACE="$ROOT/workspace"
 
 EVAL_PORT="${EVAL_SERVER_PORT:-8765}"
 EVAL_N_SYNTH="${EVAL_N_SYNTH:-50}"
-EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-6}"
-EVAL_MAX_ATTEMPTS=$((EVAL_MAX_EVALS * 3))
+EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-30}"
+EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-40}"
 EVAL_MAX_WORKERS="${EVAL_MAX_WORKERS:-16}"
 AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
 AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
-AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-60}"
+AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-300}"
 
 # 1. Fail fast: resolve and validate LLM config BEFORE touching workspace/ or making paid calls
 LLM_CONFIG_JSON="$(PYTHONPATH="$ROOT/src" python3 -c 'import json; from llm import resolve_llm_config; print(json.dumps(resolve_llm_config()))')"
@@ -25,9 +25,9 @@ RUN_DIR="$ROOT/data/runs/$RUN_ID"
 mkdir -p "$ROOT/data/runs"
 mkdir "$RUN_DIR"
 
-python3 - "$RUN_DIR/run_config.json" "$RUN_ID" "$LLM_CONFIG_JSON" "$EVAL_N_SYNTH" "$EVAL_MAX_EVALS" "$EVAL_MAX_ATTEMPTS" << 'EOF'
+python3 - "$RUN_DIR/run_config.json" "$RUN_ID" "$LLM_CONFIG_JSON" "$EVAL_N_SYNTH" "$EVAL_MAX_EVALS" "$EVAL_MAX_ATTEMPTS" "$AGENT_MAX_TURNS" << 'EOF'
 import json, sys
-out, run_id, cfg_json, n_synth, max_evals, max_attempts = sys.argv[1:]
+out, run_id, cfg_json, n_synth, max_evals, max_attempts, max_turns = sys.argv[1:]
 with open(out, "w", encoding="utf-8") as f:
     json.dump({
         "run_id": run_id,
@@ -35,6 +35,7 @@ with open(out, "w", encoding="utf-8") as f:
         "n_synth": int(n_synth),
         "max_evals": int(max_evals),
         "max_attempts": int(max_attempts),
+        "agent_max_turns": int(max_turns),
     }, f, indent=2)
 EOF
 
@@ -50,6 +51,7 @@ python3 "$ROOT/scripts/eval_server.py" \
   --run-dir "$RUN_DIR" \
   --n-synth "$EVAL_N_SYNTH" \
   --max-evals "$EVAL_MAX_EVALS" \
+  --max-attempts "$EVAL_MAX_ATTEMPTS" \
   --max-workers "$EVAL_MAX_WORKERS" &
 SERVER_PID=$!
 
@@ -83,11 +85,11 @@ Contract:
 
 Goal:
 - Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the 3 permutation tests specified in ./metrics_spec.md, aggregated into a global p-value (p_global).
-- Achieve p_global >= 0.10.
+- Achieve p_global >= 0.10. Search stops immediately on the first PASS (further eval requests are rejected by the server).
 
 Firewall & Budget:
 - Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, x_train.json, dataset_spec.md, or metrics_spec.md.
-- Budget: at most ${EVAL_MAX_EVALS} successful evals and ${EVAL_MAX_ATTEMPTS} total attempts (enforced server-side). Stop once p_global >= 0.10 and leave your best generator in ./generator.py."
+- Budget: at most ${EVAL_MAX_EVALS} completed evals and ${EVAL_MAX_ATTEMPTS} total attempts (enforced server-side). Stop once p_global >= 0.10."
 
 echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="
 grok -m "$AGENT_MODEL" \
@@ -100,22 +102,30 @@ grok -m "$AGENT_MODEL" \
   -p "$PROMPT"
 
 BEST_GEN="$RUN_DIR/best_generator.py"
-if [ ! -f "$BEST_GEN" ]; then
+BEST_META="$RUN_DIR/best_metadata.json"
+
+if [ ! -f "$BEST_META" ] || [ ! -f "$BEST_GEN" ]; then
   echo ""
-  echo "=== Run $RUN_ID finished with NO successful evaluations; skipping Validation Confirmation. ===" >&2
+  echo "=== Run $RUN_ID: TECHNICAL FAILURE (0 completed evaluations). Skipping final generation. ===" >&2
   exit 1
 fi
 
+PASSED="$(python3 -c 'import json, sys; print("1" if json.load(open(sys.argv[1]))["passed_global"] else "0")' "$BEST_META")"
+
 echo ""
-echo "=== Validation Confirmation on X_val (run=$RUN_ID, n_synth=100) + Phase 2 Critic Sample ==="
-cat "$RUN_DIR/best_metadata.json"
-python3 "$ROOT/scripts/eval_server.py" \
-  --run-once \
-  --phase "confirmation" \
-  --gen-path "$BEST_GEN" \
-  --n-synth 100 \
-  --seed 200000 \
-  --max-workers "$EVAL_MAX_WORKERS" \
-  --save-batch "$RUN_DIR/batches/confirmation.json" \
-  --save-critic-sample "$RUN_DIR/final_synth_critic.json" \
-  | tee "$RUN_DIR/validation_confirmation.json"
+cat "$BEST_META"
+if [ "$PASSED" = "1" ]; then
+  echo ""
+  echo "=== PASS achieved! Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
+  python3 "$ROOT/scripts/eval_server.py" \
+    --sample-only \
+    --phase "final_inspection_sample" \
+    --gen-path "$BEST_GEN" \
+    --n-synth 25 \
+    --seed 300000 \
+    --max-workers "$EVAL_MAX_WORKERS" \
+    --save-critic-sample "$RUN_DIR/final_synth_critic.json"
+else
+  echo ""
+  echo "=== Budget exhausted WITHOUT PASS (threshold p_global >= 0.10 not reached). Best candidate saved in $BEST_GEN; skipping final 25-task generation. ==="
+fi

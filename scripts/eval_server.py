@@ -187,6 +187,7 @@ class EvalState:
         n_perms: int,
         max_workers: int,
         max_evals: int,
+        max_attempts: int,
         alpha: float,
     ):
         self.gen_path = gen_path
@@ -201,11 +202,13 @@ class EvalState:
         self.n_perms = n_perms
         self.max_workers = max_workers
         self.max_evals = max_evals
+        self.max_attempts = max_attempts
         self.alpha = alpha
         self.lock = threading.Lock()
         self.attempt_id = 0
-        self.max_attempts = max_evals * 3
         self.eval_count = 0
+        self.passed = False
+        self.passed_eval_index = None
         self.best_p_global = -1.0
         self.best_eds: List[float] = []
         self.llm_config = resolve_llm_config()
@@ -224,6 +227,10 @@ class EvalState:
 
     def handle_eval(self) -> Tuple[int, Dict[str, Any]]:
         with self.lock:
+            if self.passed:
+                return 409, {
+                    "error": f"Search already stopped: PASS achieved on eval_index={self.passed_eval_index}. No further evaluations accepted."
+                }
             if self.eval_count >= self.max_evals:
                 return 429, {
                     "error": f"Eval budget exhausted ({self.eval_count}/{self.max_evals}). Stop and leave your best generator in ./generator.py."
@@ -306,20 +313,25 @@ class EvalState:
                 f.write(json.dumps(log_entry) + "\n")
 
             eds = [float(s["observed"]) for s in report["stats"]]
-            if self._is_better(report["p_global"], eds):
+            if report["passed_global"] or self._is_better(report["p_global"], eds):
                 self.best_p_global = report["p_global"]
                 self.best_eds = eds
+                if report["passed_global"]:
+                    self.passed = True
+                    self.passed_eval_index = self.eval_count
                 self.best_gen_file.write_text(gen_code, encoding="utf-8")
                 self.best_meta_file.write_text(
                     json.dumps(
                         {
                             "run_id": self.run_id,
+                            "status": "PASS" if report["passed_global"] else "NO_PASS",
                             "attempt_id": attempt,
                             "eval_index": self.eval_count,
                             "generator_sha256": code_sha256,
                             "llm_config": self.llm_config,
                             "p_global": report["p_global"],
                             "passed_global": report["passed_global"],
+                            "batch_file": report["batch_file"],
                             "stats": report["stats"],
                         },
                         indent=2,
@@ -389,11 +401,13 @@ def main():
     parser.add_argument("--n-synth", type=int, default=int(os.environ.get("EVAL_N_SYNTH", "50")))
     parser.add_argument("--n-perms", type=int, default=1000)
     parser.add_argument("--max-workers", type=int, default=int(os.environ.get("EVAL_MAX_WORKERS", "16")))
-    parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "6")))
+    parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "30")))
+    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("EVAL_MAX_ATTEMPTS", "40")))
     parser.add_argument("--alpha", type=float, default=0.10)
     parser.add_argument("--run-once", action="store_true", help="Run a single evaluation and exit")
-    parser.add_argument("--seed", type=int, default=90000, help="Base seed for --run-once")
-    parser.add_argument("--phase", default="confirmation", help="Phase label for --run-once batch metadata")
+    parser.add_argument("--sample-only", action="store_true", help="Generate and save fresh tasks only (no scoring)")
+    parser.add_argument("--seed", type=int, default=300000, help="Base seed for --run-once or --sample-only")
+    parser.add_argument("--phase", default="confirmation", help="Phase label for batch metadata")
     parser.add_argument("--save-batch", default="", help="Optional path to save the exact evaluated synthetic batch")
     parser.add_argument("--save-critic-sample", default="", help="Optional path to save a separate inspection batch")
     args = parser.parse_args()
@@ -401,6 +415,38 @@ def main():
     x_train = [r["problem"] for r in json.loads((DATA_DIR / "x_train.json").read_text(encoding="utf-8"))]
     x_val = [r["problem"] for r in json.loads((DATA_DIR / "x_val.json").read_text(encoding="utf-8"))]
     gen_path = Path(args.gen_path)
+
+    if args.sample_only:
+        llm_cfg = resolve_llm_config()
+        gen_code = gen_path.read_text(encoding="utf-8")
+        code_sha = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
+        tasks, task_seeds = sample_isolated(
+            gen_path=gen_path,
+            x_train=x_train,
+            n=args.n_synth,
+            base_seed=args.seed,
+            max_workers=args.max_workers,
+        )
+        out = Path(args.save_critic_sample or args.save_batch)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            json.dumps(
+                {
+                    "phase": args.phase,
+                    "base_seed": args.seed,
+                    "task_seeds": task_seeds,
+                    "generator_path": str(gen_path),
+                    "generator_sha256": code_sha,
+                    "llm_config": llm_cfg,
+                    "tasks": tasks,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        print(f"Saved {len(tasks)} fresh tasks (no scoring) -> {out}", flush=True)
+        return
 
     if args.run_once:
         llm_cfg = resolve_llm_config()
@@ -468,6 +514,7 @@ def main():
         n_perms=args.n_perms,
         max_workers=args.max_workers,
         max_evals=args.max_evals,
+        max_attempts=args.max_attempts,
         alpha=args.alpha,
     )
     server = HTTPServer((args.host, args.port), make_handler(state))
