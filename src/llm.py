@@ -24,11 +24,13 @@ from typing import List, Optional
 
 
 def _get_allowed_models() -> Optional[List[str]]:
-    raw = os.environ.get("LLM_ALLOWED_MODELS", "").strip()
-    if not raw:
+    if "LLM_ALLOWED_MODELS" not in os.environ:
         return None
-    models = [m.strip() for m in raw.split(",") if m.strip()]
-    return models or None
+    raw = os.environ["LLM_ALLOWED_MODELS"]
+    models = list(dict.fromkeys(m.strip() for m in raw.split(",") if m.strip()))
+    if not models:
+        raise ValueError("LLM_ALLOWED_MODELS is set but contains no valid model IDs")
+    return models
 
 
 def _check_allowed_model(model: str) -> None:
@@ -59,8 +61,17 @@ def list_models(timeout: int = 30) -> List[str]:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        items = data.get("data", []) if isinstance(data, dict) else []
-        return [item["id"] for item in items if isinstance(item, dict) and "id" in item]
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(f"API error from /models: {data['error']}")
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise RuntimeError(f"Malformed /models response: {str(data)[:300]}")
+        models = [
+            item["id"].strip()
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+        ]
+        return list(dict.fromkeys(models))
 
     if backend == "grok":
         proc = subprocess.run(["grok", "models"], capture_output=True, text=True, timeout=timeout)

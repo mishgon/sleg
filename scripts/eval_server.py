@@ -179,9 +179,16 @@ class EvalState:
         self.alpha = alpha
         self.lock = threading.Lock()
         self.attempt_id = 0
+        self.max_attempts = max_evals * 3
         self.eval_count = 0
         self.best_p_global = -1.0
         self.best_eds: List[float] = []
+        self.llm_config = {
+            "llm_backend": os.environ.get("LLM_BACKEND")
+            or ("openai" if os.environ.get("LLM_BASE_URL") else "grok"),
+            "llm_model": os.environ.get("LLM_MODEL") or os.environ.get("GROK_MODEL", "grok-4.7"),
+            "llm_allowed_models": os.environ.get("LLM_ALLOWED_MODELS"),
+        }
 
     def _is_better(self, p_global: float, eds: List[float]) -> bool:
         if self.best_p_global < 0.0:
@@ -200,6 +207,10 @@ class EvalState:
             if self.eval_count >= self.max_evals:
                 return 429, {
                     "error": f"Eval budget exhausted ({self.eval_count}/{self.max_evals}). Stop and leave your best generator in ./generator.py."
+                }
+            if self.attempt_id >= self.max_attempts:
+                return 429, {
+                    "error": f"Max attempts exhausted ({self.attempt_id}/{self.max_attempts}). Stop and inspect errors."
                 }
             self.attempt_id += 1
             attempt = self.attempt_id
@@ -256,6 +267,7 @@ class EvalState:
                 "eval_index": self.eval_count,
                 "status": "ok",
                 "generator_sha256": code_sha256,
+                "llm_config": self.llm_config,
                 "report": report,
                 "generator_code": gen_code,
             }
@@ -274,6 +286,7 @@ class EvalState:
                             "attempt_id": attempt,
                             "eval_index": self.eval_count,
                             "generator_sha256": code_sha256,
+                            "llm_config": self.llm_config,
                             "p_global": report["p_global"],
                             "passed_global": report["passed_global"],
                             "stats": report["stats"],
