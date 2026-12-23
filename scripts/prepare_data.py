@@ -44,6 +44,27 @@ def write_readonly(path: Path, content: str):
     os.chmod(path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
 
 
+def stratified_four_way_split(rows, seed: int = 42):
+    """Deterministically split rows into 4 equal, domain-stratified parts."""
+    rng = random.Random(seed)
+    by_domain = {}
+    for row in rows:
+        by_domain.setdefault(row.get("domain", ""), []).append(row)
+
+    ordered = []
+    for domain in sorted(by_domain):
+        bucket = list(by_domain[domain])
+        rng.shuffle(bucket)
+        ordered.extend(bucket)
+
+    splits = [[], [], [], []]
+    for i, row in enumerate(ordered):
+        splits[i % 4].append(row)
+    for split in splits:
+        rng.shuffle(split)
+    return tuple(splits)
+
+
 def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
@@ -51,36 +72,31 @@ def main():
     rows = fetch_all_rows()
     print(f"Fetched {len(rows)} rows from perplexity-ai/draco")
 
-    rng = random.Random(42)
-    indices = list(range(len(rows)))
-    rng.shuffle(indices)
-
-    half = len(rows) // 2
-    dev_rows = [rows[i] for i in indices[:half]]
-    test_rows = [rows[i] for i in indices[half:]]
-
-    train_half = len(dev_rows) // 2
-    x_train = dev_rows[:train_half]
-    x_val = dev_rows[train_half:]
+    x_train, x_val, x_test_public, x_test_private = stratified_four_way_split(rows, seed=42)
 
     for name, data in [
-        ("draco_test_locked.json", test_rows),
         ("x_train.json", x_train),
         ("x_val.json", x_val),
+        ("x_test_public.json", x_test_public),
+        ("x_test_private.json", x_test_private),
     ]:
         out = DATA_DIR / name
         out.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"Saved {len(data)} rows -> {out}")
 
-    # Copy x_train.json and official HF dataset card into workspace/ (read-only)
+    # Copy x_train.json, x_val.json, and official HF dataset card into workspace/ (read-only)
     write_readonly(
         WORKSPACE_DIR / "x_train.json",
         json.dumps(x_train, indent=2, ensure_ascii=False),
     )
+    write_readonly(
+        WORKSPACE_DIR / "x_val.json",
+        json.dumps(x_val, indent=2, ensure_ascii=False),
+    )
     with urllib.request.urlopen(README_URL, timeout=60) as resp:
         readme_text = resp.read().decode("utf-8")
     write_readonly(WORKSPACE_DIR / "dataset_spec.md", readme_text)
-    print(f"Populated read-only x_train.json and dataset_spec.md in {WORKSPACE_DIR}")
+    print(f"Populated read-only x_train.json, x_val.json, and dataset_spec.md in {WORKSPACE_DIR}")
 
 
 if __name__ == "__main__":

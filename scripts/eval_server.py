@@ -38,11 +38,26 @@ LOG_FILE = DATA_DIR / "eval_log.jsonl"
 BEST_GEN_FILE = DATA_DIR / "best_generator.py"
 
 # Runs inside a separate subprocess with cwd=workspace/ so generator.py can NEVER
-# inspect eval_server.py memory or X_val.
+# inspect eval_server.py memory, X_test_public/private, or call metric/embedding modules.
 _WORKER_SCRIPT = r"""
-import importlib.util, json, random, sys
+import importlib.abc, importlib.util, json, random, sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+_BLOCKED_MODULES = {"embed", "stats", "perm_test"}
+
+
+class _BlockMetricImports(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname.split(".")[0] in _BLOCKED_MODULES:
+            raise ImportError(
+                f"Importing '{fullname}' inside generator.py is forbidden; "
+                "metric/embedding modules are for local Researcher analysis only."
+            )
+        return None
+
+
+sys.meta_path.insert(0, _BlockMetricImports())
 
 payload = json.loads(sys.stdin.read())
 gen_path = Path(payload["gen_path"])
@@ -95,12 +110,14 @@ def sample_isolated(
             "max_workers": max_workers,
         }
     )
+    worker_env = {k: v for k, v in os.environ.items() if k not in {"EMBED_BASE_URL", "EMBED_API_KEY", "EMBED_MODEL"}}
     proc = subprocess.run(
         [sys.executable, "-c", _WORKER_SCRIPT],
         input=payload,
         capture_output=True,
         text=True,
         cwd=str(WORKSPACE_DIR),
+        env=worker_env,
         timeout=timeout,
     )
     if proc.returncode != 0:
@@ -404,6 +421,12 @@ def main():
     parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "30")))
     parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("EVAL_MAX_ATTEMPTS", "40")))
     parser.add_argument("--alpha", type=float, default=0.10)
+    parser.add_argument(
+        "--eval-split",
+        choices=["public", "private"],
+        default="public",
+        help="Hidden test split to evaluate against (default: public -> x_test_public.json)",
+    )
     parser.add_argument("--run-once", action="store_true", help="Run a single evaluation and exit")
     parser.add_argument("--sample-only", action="store_true", help="Generate and save fresh tasks only (no scoring)")
     parser.add_argument("--seed", type=int, default=300000, help="Base seed for --run-once or --sample-only")
@@ -413,7 +436,8 @@ def main():
     args = parser.parse_args()
 
     x_train = [r["problem"] for r in json.loads((DATA_DIR / "x_train.json").read_text(encoding="utf-8"))]
-    x_val = [r["problem"] for r in json.loads((DATA_DIR / "x_val.json").read_text(encoding="utf-8"))]
+    eval_split_file = DATA_DIR / ("x_test_public.json" if args.eval_split == "public" else "x_test_private.json")
+    x_val = [r["problem"] for r in json.loads(eval_split_file.read_text(encoding="utf-8"))]
     gen_path = Path(args.gen_path)
 
     if args.sample_only:
@@ -471,6 +495,7 @@ def main():
             },
         )
         report["phase"] = args.phase
+        report["eval_split"] = args.eval_split
         report["generator_sha256"] = code_sha
         report["llm_config"] = llm_cfg
         print(json.dumps(report, indent=2))

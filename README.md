@@ -11,7 +11,12 @@ Minimal, isolated-evaluator framework for autonomously optimizing a synthetic ag
 - **Isolated Evaluator (`scripts/eval_server.py` + `workspace/eval.py`):**
   - `data/x_val.json` and `data/draco_test_locked.json` live strictly outside `workspace/` (trusted-server isolation).
   - `eval_server.py` executes `workspace/generator.py` in an isolated subprocess that receives only `x_train` via stdin, enforces `max_evals` server-side, logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py` (with Pareto tie-breaking on raw Energy Distances).
-- **White-Box Metrics / Black-Box Validation (`workspace/`):** Contains `dataset_spec.md`, `x_train.json`, `eval.py`, `llm.py`, and the exact metric implementation (`embed.py`, `stats.py`, `perm_test.py`, all synced from `src/` and `chmod 444`), plus the editable `generator.py`. The agent may read and run the metric code locally on `x_train.json` and its own samples, while `X_val` and the fresh `X_synth` test draws scored by `eval.py` remain strictly isolated behind `eval_server.py`.
+- **4-Way Domain-Stratified Split (`25 / 25 / 25 / 25`):**
+  - `X_train` (`workspace/x_train.json`): 25 real tasks passed as input to `generate_one`.
+  - `X_val` (`workspace/x_val.json`): 25 real tasks visible to the Researcher for local validation and failure analysis.
+  - `X_test_public` (`data/x_test_public.json`): 25 hidden real tasks behind `eval_server.py` used during search (stops on first PASS).
+  - `X_test_private` (`data/x_test_private.json`): 25 locked real tasks evaluated **once** after PASS to confirm no overfitting to `X_test_public`.
+- **White-Box Metrics / Black-Box Test Splits (`workspace/`):** Contains `dataset_spec.md`, `x_train.json`, `x_val.json`, `eval.py`, `llm.py`, and the exact metric implementation (`embed.py`, `stats.py`, `perm_test.py`, all synced from `src/` and `chmod 444`), plus the editable `generator.py`. The Researcher may use `embed.py`/`stats.py`/`perm_test.py` for local analysis on `X_train`/`X_val`, while `eval_server.py` blocks importing them inside `generate_one` at eval time.
 
 ---
 
@@ -89,4 +94,5 @@ Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `work
 - `eval_log.jsonl` — Full trajectory of every attempt (`attempt_id`, `eval_index`, `p_global`, raw `ED`, per-test p-values, `batch_file`, and `generator.py` snapshot).
 - `batches/` — Exact persisted synthetic task arrays + `task_seeds` for every completed eval.
 - `best_generator.py` & `best_metadata.json` — Locked finalist (`status: PASS | NO_PASS`, `run_id`, `eval_index`, `sha256`, `llm_config`, metrics).
+- `private_test_report.json` — Single-shot confirmation report on locked `X_test_private` (run automatically on PASS).
 - `final_synth_critic.json` — 25 fresh synthetic tasks generated on PASS (separate seed stream, no scoring) for manual inspection.

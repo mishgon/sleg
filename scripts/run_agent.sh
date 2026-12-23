@@ -31,6 +31,8 @@ out, run_id, cfg_json, n_synth, max_evals, max_attempts, max_turns = sys.argv[1:
 with open(out, "w", encoding="utf-8") as f:
     json.dump({
         "run_id": run_id,
+        "metric_visibility": "whitebox",
+        "split": "25/25/25/25 (train/val/public_test/private_test)",
         "llm_config": json.loads(cfg_json),
         "n_synth": int(n_synth),
         "max_evals": int(max_evals),
@@ -49,6 +51,7 @@ cp "$ROOT/scripts/g0_baseline.py" "$WORKSPACE/generator.py"
 chmod 444 \
   "$WORKSPACE/dataset_spec.md" \
   "$WORKSPACE/x_train.json" \
+  "$WORKSPACE/x_val.json" \
   "$WORKSPACE/eval.py" \
   "$WORKSPACE/llm.py" \
   "$WORKSPACE/embed.py" \
@@ -86,20 +89,26 @@ if [ "$READY" -ne 1 ]; then
   exit 1
 fi
 
-PROMPT="Task: Edit ./generator.py to generate i.i.d. synthetic tasks from the same distribution as the DRACO dataset described in ./dataset_spec.md and sampled in ./x_train.json (25 i.i.d. tasks).
+PROMPT="Role: You are a Researcher building an i.i.d. synthetic task generator in ./generator.py for the DRACO dataset described in ./dataset_spec.md.
+
+Data Splits (4-way domain-stratified, 25 tasks each):
+- ./x_train.json (visible): 25 real tasks passed as input to generate_one(x_train, seed).
+- ./x_val.json (visible): 25 real tasks for your own local validation and failure analysis. Do NOT hardcode or copy x_val.json into ./generator.py.
+- X_test_public (hidden): 25 real tasks behind eval.py used to score ./generator.py during search.
+- X_test_private (locked): 25 real tasks evaluated once after PASS to confirm you did not overfit to X_test_public.
 
 Contract:
 - ./generator.py must define generate_one(x_train: list[str], seed: int) -> str, returning one independent task per call (no cross-call state; use random.Random(seed).choice(...) for independent sampling, never round-robin seed % k).
-- Use Python stdlib and call_llm(prompt, system_prompt=..., temperature=..., model=...) from ./llm.py.
+- Inside ./generator.py, use ONLY Python stdlib and call_llm(prompt, system_prompt=..., temperature=..., model=...) from ./llm.py. Importing ./embed.py, ./stats.py, or ./perm_test.py inside ./generator.py is blocked at eval time.
 - Fixed LLM pool for this run (backend=${LLM_BACKEND_RES}, default=${LLM_DEFAULT_RES}): [${LLM_POOL_RES}]. You may use the default or sample independently from this pool; do not query external model catalogs inside generate_one.
 
 Goal & Evaluation:
-- Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the exact metric implementation in ./embed.py, ./stats.py, and ./perm_test.py (3 Energy Distance permutation tests aggregated into p_global).
-- You may read and import ./embed.py, ./stats.py, and ./perm_test.py for local analysis on ./x_train.json and your own samples. Only X_val and the test-time X_synth draws scored by eval.py are hidden.
-- Achieve p_global >= 0.10. Search stops immediately on the first PASS (further eval requests are rejected by the server).
+- Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against hidden X_test_public using the exact metric implementation in ./embed.py, ./stats.py, and ./perm_test.py (3 Energy Distance permutation tests: semantic_distribution, memorization, length_distribution, aggregated into p_global).
+- You may read and import ./embed.py, ./stats.py, and ./perm_test.py in your own local diagnostic scripts (e.g., against ./x_val.json).
+- Achieve p_global >= 0.10 on X_test_public. Search stops immediately on the first PASS (further eval requests are rejected by the server).
 
 Firewall & Budget:
-- Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, embed.py, stats.py, perm_test.py, x_train.json, or dataset_spec.md.
+- Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, embed.py, stats.py, perm_test.py, x_train.json, x_val.json, or dataset_spec.md.
 - Budget: at most ${EVAL_MAX_EVALS} completed evals and ${EVAL_MAX_ATTEMPTS} total attempts (enforced server-side). Stop once p_global >= 0.10."
 
 echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="
@@ -151,7 +160,21 @@ echo ""
 cat "$BEST_META"
 if [ "$PASSED" = "1" ]; then
   echo ""
-  echo "=== PASS achieved ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT)! Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
+  echo "=== PASS achieved on X_test_public ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT)! ==="
+  echo "=== Running single-shot final confirmation on locked X_test_private ==="
+  python3 "$ROOT/scripts/eval_server.py" \
+    --run-once \
+    --eval-split private \
+    --phase "private_test_confirmation" \
+    --gen-path "$BEST_GEN" \
+    --n-synth "$EVAL_N_SYNTH" \
+    --seed 200000 \
+    --max-workers "$EVAL_MAX_WORKERS" \
+    --save-batch "$RUN_DIR/batches/private_test_confirmation.json" \
+    > "$RUN_DIR/private_test_report.json"
+  cat "$RUN_DIR/private_test_report.json"
+  echo ""
+  echo "=== Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
   python3 "$ROOT/scripts/eval_server.py" \
     --sample-only \
     --phase "final_inspection_sample" \
