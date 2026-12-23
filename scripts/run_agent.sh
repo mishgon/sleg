@@ -92,6 +92,7 @@ Firewall & Budget:
 - Budget: at most ${EVAL_MAX_EVALS} completed evals and ${EVAL_MAX_ATTEMPTS} total attempts (enforced server-side). Stop once p_global >= 0.10."
 
 echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="
+AGENT_EXIT=0
 grok -m "$AGENT_MODEL" \
   --reasoning-effort "$AGENT_EFFORT" \
   --always-approve \
@@ -99,15 +100,35 @@ grok -m "$AGENT_MODEL" \
   --disable-web-search \
   --cwd "$WORKSPACE" \
   --max-turns "$AGENT_MAX_TURNS" \
-  -p "$PROMPT"
+  -p "$PROMPT" || AGENT_EXIT=$?
 
 BEST_GEN="$RUN_DIR/best_generator.py"
 BEST_META="$RUN_DIR/best_metadata.json"
+LOG_FILE="$RUN_DIR/eval_log.jsonl"
 
-if [ ! -f "$BEST_META" ] || [ ! -f "$BEST_GEN" ]; then
+# Count actual attempts and completed evals from eval_log.jsonl
+COUNTS="$(python3 - "$LOG_FILE" << 'EOF'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+attempts = evals = 0
+if p.exists():
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        attempts += 1
+        if json.loads(line).get("status") == "ok":
+            evals += 1
+print(f"{evals} {attempts}")
+EOF
+)"
+COMPLETED_EVALS="${COUNTS%% *}"
+TOTAL_ATTEMPTS="${COUNTS##* }"
+
+if [ "$COMPLETED_EVALS" -eq 0 ] || [ ! -f "$BEST_META" ] || [ ! -f "$BEST_GEN" ]; then
   echo ""
-  echo "=== Run $RUN_ID: TECHNICAL FAILURE (0 completed evaluations). Skipping final generation. ===" >&2
-  exit 1
+  echo "=== Run $RUN_ID: TECHNICAL FAILURE (0/$EVAL_MAX_EVALS completed evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT). Skipping final generation. ===" >&2
+  exit "${AGENT_EXIT:-1}"
 fi
 
 PASSED="$(python3 -c 'import json, sys; print("1" if json.load(open(sys.argv[1]))["passed_global"] else "0")' "$BEST_META")"
@@ -116,7 +137,7 @@ echo ""
 cat "$BEST_META"
 if [ "$PASSED" = "1" ]; then
   echo ""
-  echo "=== PASS achieved! Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
+  echo "=== PASS achieved ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT)! Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
   python3 "$ROOT/scripts/eval_server.py" \
     --sample-only \
     --phase "final_inspection_sample" \
@@ -125,7 +146,18 @@ if [ "$PASSED" = "1" ]; then
     --seed 300000 \
     --max-workers "$EVAL_MAX_WORKERS" \
     --save-critic-sample "$RUN_DIR/final_synth_critic.json"
+  if [ "$AGENT_EXIT" -ne 0 ]; then
+    echo "NOTE: PASS was locked and 25 fresh tasks were generated, but grok CLI exited with code $AGENT_EXIT." >&2
+    exit "$AGENT_EXIT"
+  fi
 else
   echo ""
-  echo "=== Budget exhausted WITHOUT PASS (threshold p_global >= 0.10 not reached). Best candidate saved in $BEST_GEN; skipping final 25-task generation. ==="
+  if [ "$COMPLETED_EVALS" -ge "$EVAL_MAX_EVALS" ] || [ "$TOTAL_ATTEMPTS" -ge "$EVAL_MAX_ATTEMPTS" ]; then
+    echo "=== Budget exhausted WITHOUT PASS ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT). Best candidate saved in $BEST_GEN; skipping final 25-task generation. ==="
+  else
+    echo "=== Agent exited early WITHOUT PASS ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT). Best candidate saved in $BEST_GEN; skipping final 25-task generation. ==="
+  fi
+  if [ "$AGENT_EXIT" -ne 0 ]; then
+    exit "$AGENT_EXIT"
+  fi
 fi
