@@ -12,7 +12,6 @@ EVAL_MAX_WORKERS="${EVAL_MAX_WORKERS:-16}"
 AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
 AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
 AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-60}"
-SKIP_BLIND_JUDGE="${SKIP_BLIND_JUDGE:-0}"
 
 # 1. Fail fast: resolve and validate LLM config BEFORE touching workspace/ or making paid calls
 LLM_CONFIG_JSON="$(PYTHONPATH="$ROOT/src" python3 -c 'import json; from llm import resolve_llm_config; print(json.dumps(resolve_llm_config()))')"
@@ -120,12 +119,3 @@ python3 "$ROOT/scripts/eval_server.py" \
   --save-batch "$RUN_DIR/batches/confirmation.json" \
   --save-critic-sample "$RUN_DIR/final_synth_critic.json" \
   | tee "$RUN_DIR/validation_confirmation.json"
-
-if [ "$SKIP_BLIND_JUDGE" -ne 1 ]; then
-  echo ""
-  echo "=== Post-Run Blind Judge Diagnostic (25 X_val vs 25 fresh synthetic) ==="
-  python3 "$ROOT/scripts/blind_judge.py" \
-    --synth-file "$RUN_DIR/final_synth_critic.json" \
-    --out-dir "$RUN_DIR/blind_judge" \
-    --max-workers "$EVAL_MAX_WORKERS"
-fi
