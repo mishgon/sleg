@@ -92,6 +92,6 @@ Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `work
 - `run_config.json` — Resolved `llm_config`, budgets (`max_evals`, `max_attempts`, `agent_max_turns`), and `n_synth`.
 - `eval_log.jsonl` — Full trajectory of every attempt (`attempt_id`, `eval_index`, `p_global`, raw `ED`, per-test p-values, `batch_file`, and `generator.py` snapshot).
 - `batches/` — Exact persisted synthetic task arrays + `task_seeds` for every completed eval.
-- `best_generator.py` & `best_metadata.json` — Locked finalist (`status: PASS | NO_PASS`, `run_id`, `eval_index`, `sha256`, `llm_config`, metrics).
-- `private_test_report.json` — Single-shot confirmation report on locked `X_test_private` (run automatically on PASS).
+- `best_generator.py` & `best_metadata.json` — Locked public-leaderboard finalist (`status: PASS | NO_PASS`, `run_id`, `eval_index`, `sha256`, `llm_config`, metrics).
+- `private_test_report.json` — Independent single-shot confirmation report on locked `X_test_private` (run automatically on public PASS; records PASS/FAIL/error separately without overwriting `best_metadata.json` or blocking `final_synth_critic.json`).
 - `final_synth_critic.json` — 25 fresh synthetic tasks generated on PASS (separate seed stream, no scoring) for manual inspection.

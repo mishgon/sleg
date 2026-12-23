@@ -6,7 +6,7 @@ empirical baseline evaluation (G_0):
   1. Null calibration (real vs. real): 20 random splits of X_dev into
      (ref=15, pseudo_synth=17, pseudo_val=18).
   2. Per-test sensitivity matrix on 3 controlled defects:
-     - Exact copying (Uniform(X_train)) -> `memorization` MUST reject (p <= 0.01)
+     - Exact copying (Uniform(X_ref)) -> `memorization` MUST reject (p <= 0.01)
      - Domain collapse (single domain only) -> `semantic_distribution` MUST reject (p <= 0.01)
      - Length collapse (all truncated to ~30 words) -> `length_distribution` MUST reject (p <= 0.01)
   3. Optional empirical baseline diagnostic (G_0): reported without asserting failure.

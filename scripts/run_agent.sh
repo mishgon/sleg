@@ -109,7 +109,7 @@ The exact evaluation code is in ./embed.py, ./stats.py, and ./perm_test.py. Give
 - Allowed LLM backend & models for \`call_llm(...)\` in ./llm.py: backend=${LLM_BACKEND_RES}, default=${LLM_DEFAULT_RES}, pool=[${LLM_POOL_RES}].
 
 ## Rules & Leaderboard Budget
-- You have ${EVAL_MAX_EVALS} public leaderboard submissions (\`python3 eval.py\`). Validate and iterate locally first; submit only when ready.
+- You have ${EVAL_MAX_EVALS} public leaderboard submissions (at most ${EVAL_MAX_ATTEMPTS} total attempts including runtime errors) via \`python3 eval.py\`. Validate and iterate locally first; submit only when ready.
 - The run ends immediately on your first PASS (p_global >= 0.10).
 - Stay strictly inside the current working directory. Do not modify ./eval.py, ./llm.py, ./embed.py, ./stats.py, ./perm_test.py, ./x_dev.json, or ./dataset_spec.md."
 
@@ -164,6 +164,8 @@ if [ "$PASSED" = "1" ]; then
   echo ""
   echo "=== PASS achieved on X_test_public ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT)! ==="
   echo "=== Running single-shot final confirmation on locked X_test_private ==="
+  PRIVATE_EXIT=0
+  PRIVATE_TMP="$RUN_DIR/private_test_report.tmp"
   python3 "$ROOT/scripts/eval_server.py" \
     --run-once \
     --eval-split private \
@@ -173,10 +175,27 @@ if [ "$PASSED" = "1" ]; then
     --seed 200000 \
     --max-workers "$EVAL_MAX_WORKERS" \
     --save-batch "$RUN_DIR/batches/private_test_confirmation.json" \
-    > "$RUN_DIR/private_test_report.json"
-  cat "$RUN_DIR/private_test_report.json"
+    > "$PRIVATE_TMP" 2> "$RUN_DIR/private_test_error.log" || PRIVATE_EXIT=$?
+  if [ "$PRIVATE_EXIT" -eq 0 ] && [ -s "$PRIVATE_TMP" ]; then
+    mv "$PRIVATE_TMP" "$RUN_DIR/private_test_report.json"
+    rm -f "$RUN_DIR/private_test_error.log"
+    cat "$RUN_DIR/private_test_report.json"
+    PRIVATE_STATUS="$(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); p = r["p_global"]; print(("PASS" if r["passed_global"] else "FAIL") + f" (p_global={p:.4f})")' "$RUN_DIR/private_test_report.json")"
+    echo "=== Private confirmation result: $PRIVATE_STATUS (public PASS remains preserved in $BEST_META) ==="
+  else
+    rm -f "$PRIVATE_TMP"
+    python3 - "$RUN_DIR/private_test_report.json" "$PRIVATE_EXIT" "$RUN_DIR/private_test_error.log" << 'EOF'
+import json, sys
+from pathlib import Path
+out, code, err_path = sys.argv[1:]
+err = Path(err_path).read_text(encoding="utf-8", errors="replace").strip() if Path(err_path).exists() else ""
+Path(out).write_text(json.dumps({"status": "error", "exit_code": int(code), "error": err}, indent=2), encoding="utf-8")
+EOF
+    echo "WARNING: Private confirmation failed (exit=$PRIVATE_EXIT); recorded error in $RUN_DIR/private_test_report.json. Public PASS remains preserved in $BEST_META." >&2
+  fi
   echo ""
   echo "=== Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
+  SAMPLE_EXIT=0
   python3 "$ROOT/scripts/eval_server.py" \
     --sample-only \
     --phase "final_inspection_sample" \
@@ -184,9 +203,15 @@ if [ "$PASSED" = "1" ]; then
     --n-synth 25 \
     --seed 300000 \
     --max-workers "$EVAL_MAX_WORKERS" \
-    --save-critic-sample "$RUN_DIR/final_synth_critic.json"
+    --save-critic-sample "$RUN_DIR/final_synth_critic.json" || SAMPLE_EXIT=$?
+  if [ "$PRIVATE_EXIT" -ne 0 ]; then
+    exit "$PRIVATE_EXIT"
+  fi
+  if [ "$SAMPLE_EXIT" -ne 0 ]; then
+    exit "$SAMPLE_EXIT"
+  fi
   if [ "$AGENT_EXIT" -ne 0 ]; then
-    echo "NOTE: PASS was locked and 25 fresh tasks were generated, but grok CLI exited with code $AGENT_EXIT." >&2
+    echo "NOTE: Public PASS was locked, private confirmation ran, and 25 fresh tasks were generated, but grok CLI exited with code $AGENT_EXIT." >&2
     exit "$AGENT_EXIT"
   fi
 else
