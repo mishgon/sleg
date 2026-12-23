@@ -31,7 +31,7 @@ CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-Embedding-8B \
 *(Alternatively, omit `EMBED_BASE_URL` and install `sentence-transformers` to load `Qwen/Qwen3-Embedding-8B` in-process.)*
 
 ### 3. Choose the generator LLM backend
-**Option A — OpenRouter (lets the agent try or mix multiple generator models):**
+**Option A — OpenRouter (lets the agent try or mix an allowlisted pool of models):**
 ```bash
 export EMBED_BASE_URL="http://127.0.0.1:8001/v1"
 export EMBED_MODEL="Qwen/Qwen3-Embedding-8B"
@@ -39,6 +39,8 @@ export LLM_BACKEND="openai"
 export LLM_BASE_URL="https://openrouter.ai/api/v1"
 export LLM_API_KEY="$OPENROUTER_API_KEY"
 export LLM_MODEL="x-ai/grok-4.7"   # default model if generator.py omits model=...
+# Recommended 5-lab pool (verify exact OpenRouter slugs via GET /api/v1/models):
+export LLM_ALLOWED_MODELS="anthropic/claude-sonnet-5.5,google/gemini-helium,openai/gpt-6.1-terra,x-ai/grok-4.7,z-ai/glm-5.3-flash"
 export EVAL_MAX_WORKERS=8
 ```
 

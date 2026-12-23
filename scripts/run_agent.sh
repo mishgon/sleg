@@ -60,7 +60,7 @@ PROMPT="Task: Edit ./generator.py to generate i.i.d. synthetic tasks from the sa
 
 Contract:
 - ./generator.py must define generate_one(x_train: list[str], seed: int) -> str, returning one independent task per call (no cross-call state; use seed for randomness).
-- Use Python stdlib and call_llm(prompt, system_prompt=..., model=..., temperature=...) from ./llm.py (omit model to use the default configured model, or pass an explicit model ID if using OpenRouter).
+- Use Python stdlib and call_llm(prompt, system_prompt=..., temperature=..., model=...) from ./llm.py. Call list_models() from ./llm.py to see the exact allowed model IDs.
 
 Goal:
 - Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the 3 permutation tests specified in ./metrics_spec.md, aggregated into a global p-value (p_global).
