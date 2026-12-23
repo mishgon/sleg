@@ -31,7 +31,7 @@ CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-Embedding-8B \
 *(Alternatively, omit `EMBED_BASE_URL` and install `sentence-transformers` to load `Qwen/Qwen3-Embedding-8B` in-process.)*
 
 ### 3. Choose the generator LLM backend
-**Option A — OpenRouter (lets the agent try or mix multiple generator models):**
+**Option A — OpenRouter (lets the agent try or mix an allowlisted pool of models):**
 ```bash
 export EMBED_BASE_URL="http://127.0.0.1:8001/v1"
 export EMBED_MODEL="Qwen/Qwen3-Embedding-8B"
@@ -39,6 +39,8 @@ export LLM_BACKEND="openai"
 export LLM_BASE_URL="https://openrouter.ai/api/v1"
 export LLM_API_KEY="$OPENROUTER_API_KEY"
 export LLM_MODEL="x-ai/grok-4.7"   # default model if generator.py omits model=...
+# Recommended 5-lab pool (verify exact OpenRouter slugs via GET /api/v1/models):
+export LLM_ALLOWED_MODELS="anthropic/claude-sonnet-5.5,google/gemini-helium,openai/gpt-6.1-terra,x-ai/grok-4.7,z-ai/glm-5.3-flash"
 export EVAL_MAX_WORKERS=8
 ```
 
@@ -70,19 +72,21 @@ export EVAL_MAX_WORKERS=6
 python3 scripts/prepare_data.py
 ```
 
-### 5. Run the pre-flight audit on $\mathcal{F}_0$
-Verifies (1) Null calibration on real vs. real splits, and (2) Per-test sensitivity on controlled defects (copying, diversity/domain collapse, length collapse). Pass `--eval-g0` for an optional empirical baseline diagnostic:
+### 5. Run the pre-flight audit & one-time `G_0` baseline
+Verifies (1) Null calibration on real vs. real splits, (2) Per-test sensitivity on controlled defects (copying, diversity/domain collapse, length collapse), and (3) measures the immutable `G_0` baseline once before a series of runs (re-run whenever the default model, `G_0` prompt, data split, or evaluation suite changes):
 ```bash
-python3 scripts/audit_suite.py
+python3 scripts/audit_suite.py --eval-g0
 ```
 
 ### 6. Run the Phase 1 Optimization Agent (Grok 4.7 `xhigh`)
-Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `workspace/generator.py` to immutable `scripts/g0_baseline.py`, runs Grok 4.7 (`--reasoning-effort xhigh`) inside `workspace/` (max 6 successful evals at `n_synth=50`, target `p_global >= 0.10`), then runs **Validation Confirmation** (`n_synth=100` on `X_val` using `best_generator.py`) and saves 25 fresh inspection tasks to `data/runs/<run_id>/final_synth_critic.json` for Phase 2 review (`draco_test_locked.json` remains untouched):
+Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `workspace/generator.py` to immutable `scripts/g0_baseline.py`, runs Grok 4.7 (`--reasoning-effort xhigh`, `max_turns=300`) inside `workspace/` (defaults: `30` completed evals, `40` total attempts, `n_synth=50`, stops immediately on first `p_global >= 0.10`). On PASS, generates 25 fresh tasks into `data/runs/<run_id>/final_synth_critic.json` for manual inspection (no extra scoring; `draco_test_locked.json` remains untouched). If budget is exhausted without PASS, saves the best candidate and history without generating the final 25-task sample:
 ```bash
 ./scripts/run_agent.sh
 ```
 
 ### Outputs (per run in `data/runs/<run_id>/`)
-- `eval_log.jsonl` — Full trajectory of every attempt (`attempt_id`, `eval_index`, `p_global`, raw `ED`, per-test p-values, and `generator.py` snapshot).
-- `best_generator.py` & `best_metadata.json` — Selected finalist (`run_id`, `eval_index`, `sha256`, metrics).
-- `final_synth_critic.json` — 25 fresh synthetic tasks (independent of the test draw) for Phase 2 human/critic inspection.
+- `run_config.json` — Resolved `llm_config`, budgets (`max_evals`, `max_attempts`, `agent_max_turns`), and `n_synth`.
+- `eval_log.jsonl` — Full trajectory of every attempt (`attempt_id`, `eval_index`, `p_global`, raw `ED`, per-test p-values, `batch_file`, and `generator.py` snapshot).
+- `batches/` — Exact persisted synthetic task arrays + `task_seeds` for every completed eval.
+- `best_generator.py` & `best_metadata.json` — Locked finalist (`status: PASS | NO_PASS`, `run_id`, `eval_index`, `sha256`, `llm_config`, metrics).
+- `final_synth_critic.json` — 25 fresh synthetic tasks generated on PASS (separate seed stream, no scoring) for manual inspection.

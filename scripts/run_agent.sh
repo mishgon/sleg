@@ -6,31 +6,52 @@ WORKSPACE="$ROOT/workspace"
 
 EVAL_PORT="${EVAL_SERVER_PORT:-8765}"
 EVAL_N_SYNTH="${EVAL_N_SYNTH:-50}"
-EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-6}"
+EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-30}"
+EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-40}"
 EVAL_MAX_WORKERS="${EVAL_MAX_WORKERS:-16}"
 AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
 AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
-AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-60}"
+AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-300}"
 
+# 1. Fail fast: resolve and validate LLM config BEFORE touching workspace/ or making paid calls
+LLM_CONFIG_JSON="$(PYTHONPATH="$ROOT/src" python3 -c 'import json; from llm import resolve_llm_config; print(json.dumps(resolve_llm_config()))')"
+LLM_BACKEND_RES="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["backend"])' "$LLM_CONFIG_JSON")"
+LLM_DEFAULT_RES="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["default_model"])' "$LLM_CONFIG_JSON")"
+LLM_POOL_RES="$(python3 -c 'import json, sys; print(", ".join(json.loads(sys.argv[1])["allowed_models"]))' "$LLM_CONFIG_JSON")"
+
+# 2. Create fresh per-run directory (fail fast on duplicate RUN_ID)
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_DIR="$ROOT/data/runs/$RUN_ID"
 mkdir -p "$ROOT/data/runs"
 mkdir "$RUN_DIR"
 
-# Start every run from the immutable G_0 baseline and single-source-of-truth llm.py
+python3 - "$RUN_DIR/run_config.json" "$RUN_ID" "$LLM_CONFIG_JSON" "$EVAL_N_SYNTH" "$EVAL_MAX_EVALS" "$EVAL_MAX_ATTEMPTS" "$AGENT_MAX_TURNS" << 'EOF'
+import json, sys
+out, run_id, cfg_json, n_synth, max_evals, max_attempts, max_turns = sys.argv[1:]
+with open(out, "w", encoding="utf-8") as f:
+    json.dump({
+        "run_id": run_id,
+        "llm_config": json.loads(cfg_json),
+        "n_synth": int(n_synth),
+        "max_evals": int(max_evals),
+        "max_attempts": int(max_attempts),
+        "agent_max_turns": int(max_turns),
+    }, f, indent=2)
+EOF
+
+# 3. Reset workspace to immutable G_0 baseline and single-source-of-truth llm.py
 chmod u+w "$WORKSPACE/llm.py" 2>/dev/null || true
 cp "$ROOT/src/llm.py" "$WORKSPACE/llm.py"
 cp "$ROOT/scripts/g0_baseline.py" "$WORKSPACE/generator.py"
-
-# Ensure immutable workspace files are read-only
 chmod 444 "$WORKSPACE/dataset_spec.md" "$WORKSPACE/x_train.json" "$WORKSPACE/metrics_spec.md" "$WORKSPACE/eval.py" "$WORKSPACE/llm.py"
 
-# Start isolated eval server outside workspace/
+# 4. Start isolated eval server outside workspace/
 python3 "$ROOT/scripts/eval_server.py" \
   --port "$EVAL_PORT" \
   --run-dir "$RUN_DIR" \
   --n-synth "$EVAL_N_SYNTH" \
   --max-evals "$EVAL_MAX_EVALS" \
+  --max-attempts "$EVAL_MAX_ATTEMPTS" \
   --max-workers "$EVAL_MAX_WORKERS" &
 SERVER_PID=$!
 
@@ -42,7 +63,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Wait for eval_server health; fail fast if it never comes up
 READY=0
 for _ in $(seq 1 30); do
   if curl -sf "http://127.0.0.1:${EVAL_PORT}/health" >/dev/null; then
@@ -59,18 +79,20 @@ fi
 PROMPT="Task: Edit ./generator.py to generate i.i.d. synthetic tasks from the same distribution as the DRACO dataset described in ./dataset_spec.md and sampled in ./x_train.json (25 i.i.d. tasks).
 
 Contract:
-- ./generator.py must define generate_one(x_train: list[str], seed: int) -> str, returning one independent task per call (no cross-call state; use seed for randomness).
-- Use Python stdlib and call_llm(prompt, system_prompt=..., model=..., temperature=...) from ./llm.py (omit model to use the default configured model, or pass an explicit model ID if using OpenRouter).
+- ./generator.py must define generate_one(x_train: list[str], seed: int) -> str, returning one independent task per call (no cross-call state; use random.Random(seed).choice(...) for independent sampling, never round-robin seed % k).
+- Use Python stdlib and call_llm(prompt, system_prompt=..., temperature=..., model=...) from ./llm.py.
+- Fixed LLM pool for this run (backend=${LLM_BACKEND_RES}, default=${LLM_DEFAULT_RES}): [${LLM_POOL_RES}]. You may use the default or sample independently from this pool; do not query external model catalogs inside generate_one.
 
 Goal:
 - Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the 3 permutation tests specified in ./metrics_spec.md, aggregated into a global p-value (p_global).
-- Achieve p_global >= 0.10.
+- Achieve p_global >= 0.10. Search stops immediately on the first PASS (further eval requests are rejected by the server).
 
 Firewall & Budget:
 - Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, x_train.json, dataset_spec.md, or metrics_spec.md.
-- You have at most ${EVAL_MAX_EVALS} successful calls to 'python3 eval.py' (enforced by the server). Stop once p_global >= 0.10 and leave the best-performing generator in ./generator.py."
+- Budget: at most ${EVAL_MAX_EVALS} completed evals and ${EVAL_MAX_ATTEMPTS} total attempts (enforced server-side). Stop once p_global >= 0.10."
 
 echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="
+AGENT_EXIT=0
 grok -m "$AGENT_MODEL" \
   --reasoning-effort "$AGENT_EFFORT" \
   --always-approve \
@@ -78,22 +100,67 @@ grok -m "$AGENT_MODEL" \
   --disable-web-search \
   --cwd "$WORKSPACE" \
   --max-turns "$AGENT_MAX_TURNS" \
-  -p "$PROMPT"
+  -p "$PROMPT" || AGENT_EXIT=$?
 
 BEST_GEN="$RUN_DIR/best_generator.py"
-if [ ! -f "$BEST_GEN" ]; then
+BEST_META="$RUN_DIR/best_metadata.json"
+LOG_FILE="$RUN_DIR/eval_log.jsonl"
+
+# Count actual attempts and completed evals from eval_log.jsonl
+COUNTS="$(python3 - "$LOG_FILE" << 'EOF'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+attempts = evals = 0
+if p.exists():
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        attempts += 1
+        if json.loads(line).get("status") == "ok":
+            evals += 1
+print(f"{evals} {attempts}")
+EOF
+)"
+COMPLETED_EVALS="${COUNTS%% *}"
+TOTAL_ATTEMPTS="${COUNTS##* }"
+
+if [ "$COMPLETED_EVALS" -eq 0 ] || [ ! -f "$BEST_META" ] || [ ! -f "$BEST_GEN" ]; then
   echo ""
-  echo "=== Run $RUN_ID finished with NO successful evaluations; skipping Validation Confirmation. ===" >&2
+  echo "=== Run $RUN_ID: TECHNICAL FAILURE (0/$EVAL_MAX_EVALS completed evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT). Skipping final generation. ===" >&2
+  if [ "$AGENT_EXIT" -ne 0 ]; then
+    exit "$AGENT_EXIT"
+  fi
   exit 1
 fi
 
+PASSED="$(python3 -c 'import json, sys; print("1" if json.load(open(sys.argv[1]))["passed_global"] else "0")' "$BEST_META")"
+
 echo ""
-echo "=== Validation Confirmation on X_val (run=$RUN_ID, n_synth=100) + Phase 2 Critic Sample ==="
-cat "$RUN_DIR/best_metadata.json"
-python3 "$ROOT/scripts/eval_server.py" \
-  --run-once \
-  --gen-path "$BEST_GEN" \
-  --n-synth 100 \
-  --max-workers "$EVAL_MAX_WORKERS" \
-  --save-critic-sample "$RUN_DIR/final_synth_critic.json" \
-  | tee "$RUN_DIR/validation_confirmation.json"
+cat "$BEST_META"
+if [ "$PASSED" = "1" ]; then
+  echo ""
+  echo "=== PASS achieved ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT)! Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
+  python3 "$ROOT/scripts/eval_server.py" \
+    --sample-only \
+    --phase "final_inspection_sample" \
+    --gen-path "$BEST_GEN" \
+    --n-synth 25 \
+    --seed 300000 \
+    --max-workers "$EVAL_MAX_WORKERS" \
+    --save-critic-sample "$RUN_DIR/final_synth_critic.json"
+  if [ "$AGENT_EXIT" -ne 0 ]; then
+    echo "NOTE: PASS was locked and 25 fresh tasks were generated, but grok CLI exited with code $AGENT_EXIT." >&2
+    exit "$AGENT_EXIT"
+  fi
+else
+  echo ""
+  if [ "$COMPLETED_EVALS" -ge "$EVAL_MAX_EVALS" ] || [ "$TOTAL_ATTEMPTS" -ge "$EVAL_MAX_ATTEMPTS" ]; then
+    echo "=== Budget exhausted WITHOUT PASS ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT). Best candidate saved in $BEST_GEN; skipping final 25-task generation. ==="
+  else
+    echo "=== Agent exited early WITHOUT PASS ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT). Best candidate saved in $BEST_GEN; skipping final 25-task generation. ==="
+  fi
+  if [ "$AGENT_EXIT" -ne 0 ]; then
+    exit "$AGENT_EXIT"
+  fi
+fi
