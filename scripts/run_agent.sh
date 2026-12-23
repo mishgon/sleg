@@ -128,7 +128,10 @@ TOTAL_ATTEMPTS="${COUNTS##* }"
 if [ "$COMPLETED_EVALS" -eq 0 ] || [ ! -f "$BEST_META" ] || [ ! -f "$BEST_GEN" ]; then
   echo ""
   echo "=== Run $RUN_ID: TECHNICAL FAILURE (0/$EVAL_MAX_EVALS completed evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT). Skipping final generation. ===" >&2
-  exit "${AGENT_EXIT:-1}"
+  if [ "$AGENT_EXIT" -ne 0 ]; then
+    exit "$AGENT_EXIT"
+  fi
+  exit 1
 fi
 
 PASSED="$(python3 -c 'import json, sys; print("1" if json.load(open(sys.argv[1]))["passed_global"] else "0")' "$BEST_META")"
