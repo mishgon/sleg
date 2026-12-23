@@ -1,7 +1,7 @@
 """Joint Monte Carlo permutation test with Westfall-Young rank-based min-p (`p_global`).
 
 Every TestStatistic is permutation-equivariant:
-  1. `prepare(pooled_texts, x_train)` runs ONCE on `list(x_synth) + list(x_val)`
+  1. `prepare(pooled_texts, x_ref)` runs ONCE on `list(x_synth) + list(x_real)`
      completely blind to group labels, returning a precomputed object (e.g., pairwise
      distance matrix).
   2. `stat(precomputed, idx_a, idx_b) -> float` evaluates a scalar discrepancy where
@@ -32,7 +32,7 @@ class SuiteResult:
     p_global: float
     min_p: float
     n_synth: int
-    n_val: int
+    n_real: int
     n_perms: int
     stats: List[Dict[str, Any]]
 
@@ -61,8 +61,8 @@ def _upper_tail_rank_pvalues(col: np.ndarray, tol: float = 1e-12) -> np.ndarray:
 def run_suite_permutation_test(
     suite: Sequence[TestStatistic],
     x_synth: Sequence[str],
-    x_val: Sequence[str],
-    x_train: Sequence[str],
+    x_real: Sequence[str],
+    x_ref: Sequence[str],
     n_perms: int = 1000,
     seed: int = 0,
     alpha: float = 0.10,
@@ -72,11 +72,11 @@ def run_suite_permutation_test(
         raise ValueError("Test suite must be non-empty")
 
     n_s = len(x_synth)
-    n_v = len(x_val)
-    n_total = n_s + n_v
-    pooled = list(x_synth) + list(x_val)
+    n_r = len(x_real)
+    n_total = n_s + n_r
+    pooled = list(x_synth) + list(x_real)
 
-    prepared = [st.prepare(pooled, x_train) for st in suite]
+    prepared = [st.prepare(pooled, x_ref) for st in suite]
 
     n_rows = n_perms + 1
     k = len(suite)
@@ -121,7 +121,7 @@ def run_suite_permutation_test(
         p_global=p_global,
         min_p=obs_min_p,
         n_synth=n_s,
-        n_val=n_v,
+        n_real=n_r,
         n_perms=n_perms,
         stats=stat_rows,
     )

@@ -1,22 +1,21 @@
 # Synthetic Task Distribution Matching (Phase 1)
 
-Minimal, isolated-evaluator framework for autonomously optimizing a synthetic agentic task generator (`workspace/generator.py`) so its outputs are statistically indistinguishable from held-out real tasks (`X_val`), conditioned on `X_train`.
+Minimal, isolated-evaluator framework for autonomously designing a synthetic agentic task generator (`workspace/generator.py`) so its outputs are statistically indistinguishable from held-out real tasks (`X_test_public` / `X_test_private`), conditioned on `X_dev`.
 
 ## Architecture
 
 - **Foundation Suite $\mathcal{F}_0$ (`src/stats.py`, `src/perm_test.py`):** 3 complementary **Energy Distance** tests on feature maps $f: X \to \mathbb{R}^d$, aggregated via **Westfall-Young rank-based min-p (`p_global`)** ($B = 1000$):
   1. `semantic_distribution`: $f(x) = \text{Embed}(x) \in \mathbb{R}^D$ (`Qwen/Qwen3-Embedding-8B`, L2-normalized).
-  2. `memorization`: $f(x) = \max_{t \in X_{\text{train}}} \cos(\text{Embed}(x), \text{Embed}(t)) \in \mathbb{R}^1$ (1D Energy Distance).
+  2. `memorization`: $f(x) = \max_{t \in X_{\text{dev}}} \cos(\text{Embed}(x), \text{Embed}(t)) \in \mathbb{R}^1$ (1D Energy Distance against the full visible dev set).
   3. `length_distribution`: $f(x) = \text{wordcount}(x) \in \mathbb{R}^1$ (1D Energy Distance).
 - **Isolated Evaluator (`scripts/eval_server.py` + `workspace/eval.py`):**
-  - `data/x_val.json` and `data/draco_test_locked.json` live strictly outside `workspace/` (trusted-server isolation).
-  - `eval_server.py` executes `workspace/generator.py` in an isolated subprocess that receives only `x_train` via stdin, enforces `max_evals` server-side, logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py` (with Pareto tie-breaking on raw Energy Distances).
-- **4-Way Domain-Stratified Split (`25 / 25 / 25 / 25`):**
-  - `X_train` (`workspace/x_train.json`): 25 real tasks passed as input to `generate_one`.
-  - `X_val` (`workspace/x_val.json`): 25 real tasks visible to the Researcher for local validation and failure analysis.
-  - `X_test_public` (`data/x_test_public.json`): 25 hidden real tasks behind `eval_server.py` used during search (stops on first PASS).
-  - `X_test_private` (`data/x_test_private.json`): 25 locked real tasks evaluated **once** after PASS to confirm no overfitting to `X_test_public`.
-- **White-Box Metrics / Black-Box Test Splits (`workspace/`):** Contains `dataset_spec.md`, `x_train.json`, `x_val.json`, `eval.py`, `llm.py`, and the exact metric implementation (`embed.py`, `stats.py`, `perm_test.py`, all synced from `src/` and `chmod 444`), plus the editable `generator.py`. The Researcher may use `embed.py`/`stats.py`/`perm_test.py` for local analysis on `X_train`/`X_val`, while `eval_server.py` blocks importing them inside `generate_one` at eval time.
+  - `data/x_test_public.json` and `data/x_test_private.json` live strictly outside `workspace/`.
+  - `eval_server.py` stages `workspace/generator.py` in a clean temporary directory containing ONLY `{generator.py, llm.py, x_dev.json}` (with `EMBED_*` and `PYTHONPATH` stripped), enforces the public leaderboard submission budget (`max_evals = 3`), logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py`.
+- **Domain-Stratified Kaggle Split (`50 / 25 / 25`):**
+  - `Dev` (`workspace/x_dev.json`, 50 tasks): Full visible dataset for designing `generator.py` and running local validation (e.g., held-out train/val splits or k-fold CV).
+  - `Public Test` (`data/x_test_public.json`, 25 tasks): Hidden public leaderboard behind `eval.py` (3 submissions, stops on first PASS).
+  - `Private Test` (`data/x_test_private.json`, 25 tasks): Locked holdout evaluated **once** automatically on PASS to confirm no leaderboard overfitting.
+- **White-Box Metrics / Black-Box Test Splits (`workspace/`):** Contains `dataset_spec.md`, `x_dev.json`, `eval.py`, `llm.py`, and the exact metric implementation (`embed.py`, `stats.py`, `perm_test.py`, all synced from `src/` and `chmod 444`), plus the editable `generator.py` (`generate_one(seed: int) -> str`). The Researcher may use `embed.py`/`stats.py`/`perm_test.py` freely for local validation on `x_dev.json`; at evaluation time they are absent from the staged directory.
 
 ---
 
@@ -83,8 +82,8 @@ Verifies (1) Null calibration on real vs. real splits, (2) Per-test sensitivity 
 python3 scripts/audit_suite.py --eval-g0
 ```
 
-### 6. Run the Phase 1 Optimization Agent (Grok 4.7 `xhigh`)
-Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `workspace/generator.py` to immutable `scripts/g0_baseline.py`, runs Grok 4.7 (`--reasoning-effort xhigh`, `max_turns=300`) inside `workspace/` (defaults: `30` completed evals, `40` total attempts, `n_synth=50`, stops immediately on first `p_global >= 0.10`). On PASS, generates 25 fresh tasks into `data/runs/<run_id>/final_synth_critic.json` for manual inspection (no extra scoring; `draco_test_locked.json` remains untouched). If budget is exhausted without PASS, saves the best candidate and history without generating the final 25-task sample:
+### 6. Run the Phase 1 Researcher Agent (Grok 4.7 `xhigh`)
+Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `workspace/generator.py` to immutable `scripts/g0_baseline.py`, runs Grok 4.7 (`--reasoning-effort xhigh`, `max_turns=300`) inside `workspace/` (defaults: `3` public leaderboard submissions, `6` total attempts, `n_synth=50`, stops immediately on first `p_global >= 0.10` on `X_test_public`). On PASS, runs **one** final confirmation evaluation against locked `X_test_private` (`data/runs/<run_id>/private_test_report.json`) and generates 25 fresh tasks into `data/runs/<run_id>/final_synth_critic.json` for manual inspection. If budget is exhausted without PASS, saves the best candidate and history without running private test confirmation or generating the final 25-task sample:
 ```bash
 ./scripts/run_agent.sh
 ```

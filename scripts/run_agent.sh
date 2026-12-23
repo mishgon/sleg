@@ -6,8 +6,8 @@ WORKSPACE="$ROOT/workspace"
 
 EVAL_PORT="${EVAL_SERVER_PORT:-8765}"
 EVAL_N_SYNTH="${EVAL_N_SYNTH:-50}"
-EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-30}"
-EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-40}"
+EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-3}"
+EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-6}"
 EVAL_MAX_WORKERS="${EVAL_MAX_WORKERS:-16}"
 AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
 AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
@@ -32,7 +32,7 @@ with open(out, "w", encoding="utf-8") as f:
     json.dump({
         "run_id": run_id,
         "metric_visibility": "whitebox",
-        "split": "25/25/25/25 (train/val/public_test/private_test)",
+        "split": "50/25/25 (dev/public_test/private_test)",
         "llm_config": json.loads(cfg_json),
         "n_synth": int(n_synth),
         "max_evals": int(max_evals),
@@ -50,8 +50,7 @@ done
 cp "$ROOT/scripts/g0_baseline.py" "$WORKSPACE/generator.py"
 chmod 444 \
   "$WORKSPACE/dataset_spec.md" \
-  "$WORKSPACE/x_train.json" \
-  "$WORKSPACE/x_val.json" \
+  "$WORKSPACE/x_dev.json" \
   "$WORKSPACE/eval.py" \
   "$WORKSPACE/llm.py" \
   "$WORKSPACE/embed.py" \
@@ -89,27 +88,30 @@ if [ "$READY" -ne 1 ]; then
   exit 1
 fi
 
-PROMPT="Role: You are a Researcher building an i.i.d. synthetic task generator in ./generator.py for the DRACO dataset described in ./dataset_spec.md.
+PROMPT="You are a Researcher competing in a synthetic data generation benchmark for the DRACO dataset (./dataset_spec.md).
 
-Data Splits (4-way domain-stratified, 25 tasks each):
-- ./x_train.json (visible): 25 real tasks passed as input to generate_one(x_train, seed).
-- ./x_val.json (visible): 25 real tasks for your own local validation and failure analysis. Do NOT hardcode or copy x_val.json into ./generator.py.
-- X_test_public (hidden): 25 real tasks behind eval.py used to score ./generator.py during search.
-- X_test_private (locked): 25 real tasks evaluated once after PASS to confirm you did not overfit to X_test_public.
+## Objective
+Write a self-contained Python generator in ./generator.py that uses Python and the pretrained LLMs in ./llm.py to draw i.i.d. synthetic tasks from the same distribution as real DRACO tasks.
 
-Contract:
-- ./generator.py must define generate_one(x_train: list[str], seed: int) -> str, returning one independent task per call (no cross-call state; use random.Random(seed).choice(...) for independent sampling, never round-robin seed % k).
-- Inside ./generator.py, use ONLY Python stdlib and call_llm(prompt, system_prompt=..., temperature=..., model=...) from ./llm.py. Importing ./embed.py, ./stats.py, or ./perm_test.py inside ./generator.py is blocked at eval time.
-- Fixed LLM pool for this run (backend=${LLM_BACKEND_RES}, default=${LLM_DEFAULT_RES}): [${LLM_POOL_RES}]. You may use the default or sample independently from this pool; do not query external model catalogs inside generate_one.
+## Data (Domain-Stratified Kaggle Split)
+- Dev (./x_dev.json, 50 tasks): Your full visible development dataset. Use it both to design your generator and for local validation (e.g., via held-out train/val splits or k-fold cross-validation).
+- Public Test (25 tasks, hidden): The public leaderboard scored by \`python3 eval.py\`.
+- Private Test (25 tasks, locked): Evaluated once after you pass the public leaderboard to confirm generalization without leaderboard overfitting.
 
-Goal & Evaluation:
-- Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against hidden X_test_public using the exact metric implementation in ./embed.py, ./stats.py, and ./perm_test.py (3 Energy Distance permutation tests: semantic_distribution, memorization, length_distribution, aggregated into p_global).
-- You may read and import ./embed.py, ./stats.py, and ./perm_test.py in your own local diagnostic scripts (e.g., against ./x_val.json).
-- Achieve p_global >= 0.10 on X_test_public. Search stops immediately on the first PASS (further eval requests are rejected by the server).
+## Evaluation Metric (White-Box)
+The exact evaluation code is in ./embed.py, ./stats.py, and ./perm_test.py. Given n_synth = ${EVAL_N_SYNTH} freshly generated tasks and 25 held-out test tasks, the evaluator runs 3 joint Energy Distance permutation tests — semantic_distribution, memorization (nearest-neighbor similarity to ./x_dev.json), and length_distribution — aggregated into a Westfall-Young global p-value (p_global).
+- Pass criterion: p_global >= 0.10.
+- You may read and import ./embed.py, ./stats.py, and ./perm_test.py in your own local scripts to evaluate and analyze your generator before submitting.
 
-Firewall & Budget:
-- Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, embed.py, stats.py, perm_test.py, x_train.json, x_val.json, or dataset_spec.md.
-- Budget: at most ${EVAL_MAX_EVALS} completed evals and ${EVAL_MAX_ATTEMPTS} total attempts (enforced server-side). Stop once p_global >= 0.10."
+## Submission Contract (./generator.py)
+- Define \`generate_one(seed: int) -> str\`. Each call receives an independent random integer \`seed\` and must return one i.i.d. synthetic task string with no cross-call state.
+- Evaluation runs ./generator.py in an isolated directory containing only ./generator.py, ./llm.py, and ./x_dev.json (Python stdlib only; ./embed.py, ./stats.py, ./perm_test.py, and any extra local files are unavailable at evaluation time).
+- Allowed LLM backend & models for \`call_llm(...)\` in ./llm.py: backend=${LLM_BACKEND_RES}, default=${LLM_DEFAULT_RES}, pool=[${LLM_POOL_RES}].
+
+## Rules & Leaderboard Budget
+- You have ${EVAL_MAX_EVALS} public leaderboard submissions (\`python3 eval.py\`). Validate and iterate locally first; submit only when ready.
+- The run ends immediately on your first PASS (p_global >= 0.10).
+- Stay strictly inside the current working directory. Do not modify ./eval.py, ./llm.py, ./embed.py, ./stats.py, ./perm_test.py, ./x_dev.json, or ./dataset_spec.md."
 
 echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="
 AGENT_EXIT=0

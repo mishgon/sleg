@@ -49,11 +49,12 @@ def main():
     parser.add_argument("--eval-g0", action="store_true", help="Also run empirical G_0 baseline diagnostic")
     args = parser.parse_args()
 
-    train_rows = json.loads((DATA_DIR / "x_train.json").read_text(encoding="utf-8"))
-    val_rows = json.loads((DATA_DIR / "x_val.json").read_text(encoding="utf-8"))
-    x_train = [r["problem"] for r in train_rows]
+    dev_rows = json.loads((DATA_DIR / "x_dev.json").read_text(encoding="utf-8"))
+    x_dev = [r["problem"] for r in dev_rows]
+    ref_rows = dev_rows[: len(dev_rows) // 2]
+    val_rows = dev_rows[len(dev_rows) // 2 :]
+    x_ref = [r["problem"] for r in ref_rows]
     x_val = [r["problem"] for r in val_rows]
-    x_dev = x_train + x_val
 
     print(f"Embedding {len(x_dev)} dev tasks via configured embedding backend...")
     dev_embs = embed_texts(x_dev)
@@ -92,26 +93,26 @@ def main():
     print(f"  STATUS: {'PASS' if null_ok else 'WARNING'}\n")
 
     # 2. Per-test sensitivity matrix on 3 controlled defects
-    print(f"=== Audit 2: Per-Test Sensitivity Matrix (n_synth={args.n_synth} vs X_val) ===")
+    print(f"=== Audit 2: Per-Test Sensitivity Matrix (n_synth={args.n_synth}, 25/25 dev split) ===")
     rng = random.Random(7)
 
-    # Defect A: Exact copying of X_train -> memorization must catch
-    x_copy = [rng.choice(x_train) for _ in range(args.n_synth)]
+    # Defect A: Exact copying of X_ref -> memorization must catch
+    x_copy = [rng.choice(x_ref) for _ in range(args.n_synth)]
     res_copy = run_suite_permutation_test(
-        build_foundation_suite(embed_fn=cached_embed), x_copy, x_val, x_train, n_perms=args.n_perms, seed=42
+        build_foundation_suite(embed_fn=cached_embed), x_copy, x_val, x_ref, n_perms=args.n_perms, seed=42
     )
 
-    # Defect B: Domain collapse (Finance-only tasks from X_train) -> semantic_distribution must catch
-    fin_tasks = [r["problem"] for r in train_rows if r.get("domain") == "Finance"] or x_train[:3]
+    # Defect B: Domain collapse (Finance-only tasks from X_ref) -> semantic_distribution must catch
+    fin_tasks = [r["problem"] for r in ref_rows if r.get("domain") == "Finance"] or x_ref[:3]
     x_dom = [rng.choice(fin_tasks) for _ in range(args.n_synth)]
     res_dom = run_suite_permutation_test(
-        build_foundation_suite(embed_fn=cached_embed), x_dom, x_val, x_train, n_perms=args.n_perms, seed=42
+        build_foundation_suite(embed_fn=cached_embed), x_dom, x_val, x_ref, n_perms=args.n_perms, seed=42
     )
 
     # Defect C: Length collapse (truncate every task to 25 words) -> length_distribution must catch
-    x_short = [" ".join(rng.choice(x_train).split()[:25]) for _ in range(args.n_synth)]
+    x_short = [" ".join(rng.choice(x_ref).split()[:25]) for _ in range(args.n_synth)]
     res_len = run_suite_permutation_test(
-        build_foundation_suite(embed_fn=cached_embed), x_short, x_val, x_train, n_perms=args.n_perms, seed=42
+        build_foundation_suite(embed_fn=cached_embed), x_short, x_val, x_ref, n_perms=args.n_perms, seed=42
     )
 
     checks = [
@@ -132,16 +133,16 @@ def main():
 
     # 3. Optional empirical G_0 baseline diagnostic (never asserted to fail)
     if args.eval_g0:
-        print(f"=== Diagnostic: Immutable Baseline G_0 (scripts/g0_baseline.py, n_synth={args.n_synth} vs X_val) ===")
+        x_pub = [r["problem"] for r in json.loads((DATA_DIR / "x_test_public.json").read_text(encoding="utf-8"))]
+        print(f"=== Diagnostic: Immutable Baseline G_0 (scripts/g0_baseline.py, n_synth={args.n_synth} vs X_test_public) ===")
         x_g0, _ = sample_isolated(
             gen_path=ROOT / "scripts" / "g0_baseline.py",
-            x_train=x_train,
             n=args.n_synth,
             base_seed=5000,
             max_workers=args.max_workers,
         )
         res_g0 = run_suite_permutation_test(
-            build_foundation_suite(embed_fn=cached_embed), x_g0, x_val, x_train, n_perms=args.n_perms, seed=42
+            build_foundation_suite(embed_fn=cached_embed), x_g0, x_pub, x_dev, n_perms=args.n_perms, seed=42
         )
         print(f"  p_global = {res_g0.p_global:.4f}")
         for s in res_g0.stats:
