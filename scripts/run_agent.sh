@@ -39,11 +39,21 @@ with open(out, "w", encoding="utf-8") as f:
     }, f, indent=2)
 EOF
 
-# 3. Reset workspace to immutable G_0 baseline and single-source-of-truth llm.py
-chmod u+w "$WORKSPACE/llm.py" 2>/dev/null || true
-cp "$ROOT/src/llm.py" "$WORKSPACE/llm.py"
+# 3. Reset workspace to immutable G_0 baseline and single-source-of-truth src/ modules
+READONLY_SRC_FILES=(llm.py embed.py stats.py perm_test.py)
+for f in "${READONLY_SRC_FILES[@]}"; do
+  chmod u+w "$WORKSPACE/$f" 2>/dev/null || true
+  cp "$ROOT/src/$f" "$WORKSPACE/$f"
+done
 cp "$ROOT/scripts/g0_baseline.py" "$WORKSPACE/generator.py"
-chmod 444 "$WORKSPACE/dataset_spec.md" "$WORKSPACE/x_train.json" "$WORKSPACE/metrics_spec.md" "$WORKSPACE/eval.py" "$WORKSPACE/llm.py"
+chmod 444 \
+  "$WORKSPACE/dataset_spec.md" \
+  "$WORKSPACE/x_train.json" \
+  "$WORKSPACE/eval.py" \
+  "$WORKSPACE/llm.py" \
+  "$WORKSPACE/embed.py" \
+  "$WORKSPACE/stats.py" \
+  "$WORKSPACE/perm_test.py"
 
 # 4. Start isolated eval server outside workspace/
 python3 "$ROOT/scripts/eval_server.py" \
@@ -83,12 +93,13 @@ Contract:
 - Use Python stdlib and call_llm(prompt, system_prompt=..., temperature=..., model=...) from ./llm.py.
 - Fixed LLM pool for this run (backend=${LLM_BACKEND_RES}, default=${LLM_DEFAULT_RES}): [${LLM_POOL_RES}]. You may use the default or sample independently from this pool; do not query external model catalogs inside generate_one.
 
-Goal:
-- Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the 3 permutation tests specified in ./metrics_spec.md, aggregated into a global p-value (p_global).
+Goal & Evaluation:
+- Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the exact metric implementation in ./embed.py, ./stats.py, and ./perm_test.py (3 Energy Distance permutation tests aggregated into p_global).
+- You may read and import ./embed.py, ./stats.py, and ./perm_test.py for local analysis on ./x_train.json and your own samples. Only X_val and the test-time X_synth draws scored by eval.py are hidden.
 - Achieve p_global >= 0.10. Search stops immediately on the first PASS (further eval requests are rejected by the server).
 
 Firewall & Budget:
-- Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, x_train.json, dataset_spec.md, or metrics_spec.md.
+- Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, embed.py, stats.py, perm_test.py, x_train.json, or dataset_spec.md.
 - Budget: at most ${EVAL_MAX_EVALS} completed evals and ${EVAL_MAX_ATTEMPTS} total attempts (enforced server-side). Stop once p_global >= 0.10."
 
 echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="

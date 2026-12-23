@@ -11,7 +11,7 @@ Minimal, isolated-evaluator framework for autonomously optimizing a synthetic ag
 - **Isolated Evaluator (`scripts/eval_server.py` + `workspace/eval.py`):**
   - `data/x_val.json` and `data/draco_test_locked.json` live strictly outside `workspace/` (trusted-server isolation).
   - `eval_server.py` executes `workspace/generator.py` in an isolated subprocess that receives only `x_train` via stdin, enforces `max_evals` server-side, logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py` (with Pareto tie-breaking on raw Energy Distances).
-- **Minimal Agent Workspace (`workspace/`):** Contains only `dataset_spec.md`, `x_train.json`, `metrics_spec.md` (implementation-agnostic specs), `eval.py`, `llm.py` (all `chmod 444`), and the editable `generator.py`.
+- **White-Box Metrics / Black-Box Validation (`workspace/`):** Contains `dataset_spec.md`, `x_train.json`, `eval.py`, `llm.py`, and the exact metric implementation (`embed.py`, `stats.py`, `perm_test.py`, all synced from `src/` and `chmod 444`), plus the editable `generator.py`. The agent may read and run the metric code locally on `x_train.json` and its own samples, while `X_val` and the fresh `X_synth` test draws scored by `eval.py` remain strictly isolated behind `eval_server.py`.
 
 ---
 
