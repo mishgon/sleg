@@ -72,10 +72,10 @@ export EVAL_MAX_WORKERS=6
 python3 scripts/prepare_data.py
 ```
 
-### 5. Run the pre-flight audit on $\mathcal{F}_0$
-Verifies (1) Null calibration on real vs. real splits, and (2) Per-test sensitivity on controlled defects (copying, diversity/domain collapse, length collapse). Pass `--eval-g0` for an optional empirical baseline diagnostic:
+### 5. Run the pre-flight audit & one-time `G_0` baseline
+Verifies (1) Null calibration on real vs. real splits, (2) Per-test sensitivity on controlled defects (copying, diversity/domain collapse, length collapse), and (3) measures the immutable `G_0` baseline once before a series of runs (re-run whenever the default model, `G_0` prompt, data split, or evaluation suite changes):
 ```bash
-python3 scripts/audit_suite.py
+python3 scripts/audit_suite.py --eval-g0
 ```
 
 ### 6. Run the Phase 1 Optimization Agent (Grok 4.7 `xhigh`)

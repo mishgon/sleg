@@ -45,19 +45,7 @@ cp "$ROOT/src/llm.py" "$WORKSPACE/llm.py"
 cp "$ROOT/scripts/g0_baseline.py" "$WORKSPACE/generator.py"
 chmod 444 "$WORKSPACE/dataset_spec.md" "$WORKSPACE/x_train.json" "$WORKSPACE/metrics_spec.md" "$WORKSPACE/eval.py" "$WORKSPACE/llm.py"
 
-# 4. Automatically measure immutable G_0 baseline BEFORE the agent edits anything (outside 6-eval budget)
-echo "=== Measuring Immutable Baseline G_0 (n_synth=${EVAL_N_SYNTH}) ==="
-python3 "$ROOT/scripts/eval_server.py" \
-  --run-once \
-  --phase "baseline_g0" \
-  --gen-path "$ROOT/scripts/g0_baseline.py" \
-  --n-synth "$EVAL_N_SYNTH" \
-  --seed 100000 \
-  --max-workers "$EVAL_MAX_WORKERS" \
-  --save-batch "$RUN_DIR/batches/baseline_g0.json" \
-  | tee "$RUN_DIR/baseline_g0.json"
-
-# 5. Start isolated eval server outside workspace/
+# 4. Start isolated eval server outside workspace/
 python3 "$ROOT/scripts/eval_server.py" \
   --port "$EVAL_PORT" \
   --run-dir "$RUN_DIR" \
