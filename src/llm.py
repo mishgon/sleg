@@ -23,70 +23,55 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 
-def _get_allowed_models() -> Optional[List[str]]:
-    if "LLM_ALLOWED_MODELS" not in os.environ:
-        return None
-    raw = os.environ["LLM_ALLOWED_MODELS"]
-    models = list(dict.fromkeys(m.strip() for m in raw.split(",") if m.strip()))
-    if not models:
-        raise ValueError("LLM_ALLOWED_MODELS is set but contains no valid model IDs")
-    return models
+def resolve_llm_config() -> dict:
+    """Single source of truth for LLM backend, default model, and allowed model pool.
 
-
-def _check_allowed_model(model: str) -> None:
-    allowed = _get_allowed_models()
-    if allowed is not None and model not in allowed:
-        raise ValueError(
-            f"Model {model!r} is not in LLM_ALLOWED_MODELS. Allowed models: {allowed}"
-        )
-
-
-def list_models(timeout: int = 30) -> List[str]:
-    """Return available model IDs (from LLM_ALLOWED_MODELS if set, else queried from backend)."""
-    allowed = _get_allowed_models()
-    if allowed is not None:
-        return list(allowed)
-
+    Rules:
+      - backend: LLM_BACKEND if set, else "openai" if LLM_BASE_URL is set, else "grok".
+      - default_model: LLM_MODEL (required for openai), or GROK_MODEL (default "grok-4.7").
+      - allowed_models: if LLM_ALLOWED_MODELS is set, parsed/deduplicated (must be non-empty
+        and must contain default_model). If unset, defaults to [default_model] so the search
+        space is explicitly bounded unless LLM_UNRESTRICTED=1.
+    """
     backend = os.environ.get("LLM_BACKEND")
     if not backend:
         backend = "openai" if os.environ.get("LLM_BASE_URL") else "grok"
+    if backend not in ("openai", "grok"):
+        raise ValueError(f"Unknown LLM_BACKEND: {backend!r} (expected 'openai' or 'grok')")
 
     if backend == "openai":
-        base_url = os.environ["LLM_BASE_URL"].rstrip("/")
-        api_key = os.environ.get("LLM_API_KEY", "EMPTY")
-        req = urllib.request.Request(
-            f"{base_url}/models",
-            headers={"Authorization": f"Bearer {api_key}"},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if isinstance(data, dict) and data.get("error"):
-            raise RuntimeError(f"API error from /models: {data['error']}")
-        items = data.get("data") if isinstance(data, dict) else None
-        if not isinstance(items, list):
-            raise RuntimeError(f"Malformed /models response: {str(data)[:300]}")
-        models = [
-            item["id"].strip()
-            for item in items
-            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
-        ]
-        return list(dict.fromkeys(models))
+        if not os.environ.get("LLM_BASE_URL", "").strip():
+            raise ValueError("LLM_BASE_URL must be set when LLM_BACKEND='openai'")
+        default_model = os.environ.get("LLM_MODEL", "").strip()
+        if not default_model:
+            raise ValueError("LLM_MODEL must be explicitly set when LLM_BACKEND='openai'")
+    else:
+        default_model = os.environ.get("GROK_MODEL", "grok-4.7").strip()
+        if not default_model:
+            raise ValueError("GROK_MODEL cannot be empty")
 
-    if backend == "grok":
-        proc = subprocess.run(["grok", "models"], capture_output=True, text=True, timeout=timeout)
-        if proc.returncode != 0:
-            raise RuntimeError(f"grok models failed (code {proc.returncode}): {proc.stderr.strip()}")
-        models = []
-        for line in proc.stdout.splitlines():
-            s = line.strip()
-            if s.startswith("- ") or s.startswith("* "):
-                tok = s[2:].split()[0]
-                if tok and tok != "default":
-                    models.append(tok)
-        return models
+    if "LLM_ALLOWED_MODELS" in os.environ:
+        raw = os.environ["LLM_ALLOWED_MODELS"]
+        allowed = list(dict.fromkeys(m.strip() for m in raw.split(",") if m.strip()))
+        if not allowed:
+            raise ValueError("LLM_ALLOWED_MODELS is set but contains no valid model IDs")
+        if default_model not in allowed:
+            raise ValueError(
+                f"Default model {default_model!r} is not in LLM_ALLOWED_MODELS: {allowed}"
+            )
+    else:
+        allowed = [default_model]
 
-    raise ValueError(f"Unknown LLM_BACKEND: {backend!r} (expected 'openai' or 'grok')")
+    return {
+        "backend": backend,
+        "default_model": default_model,
+        "allowed_models": allowed,
+    }
+
+
+def list_models() -> List[str]:
+    """Return the exact ordered list of allowed model IDs for this run."""
+    return list(resolve_llm_config()["allowed_models"])
 
 
 def _compute_retry_delay(attempt: int, retry_after: Optional[str] = None, max_delay: float = 60.0) -> Optional[float]:
@@ -256,14 +241,15 @@ def call_llm(
     *,
     model: Optional[str] = None,
 ) -> str:
-    """Run one independent single-turn LLM call using the configured backend."""
-    backend = os.environ.get("LLM_BACKEND")
-    if not backend:
-        backend = "openai" if os.environ.get("LLM_BASE_URL") else "grok"
+    """Run one independent single-turn LLM call using the resolved configuration."""
+    cfg = resolve_llm_config()
+    resolved = model if model is not None else cfg["default_model"]
+    if resolved not in cfg["allowed_models"]:
+        raise ValueError(
+            f"Model {resolved!r} is not in allowed_models: {cfg['allowed_models']}"
+        )
 
-    if backend == "openai":
-        resolved = model or os.environ.get("LLM_MODEL", "default")
-        _check_allowed_model(resolved)
+    if cfg["backend"] == "openai":
         return _call_openai_compat(
             prompt=prompt,
             system_prompt=system_prompt,
@@ -272,13 +258,9 @@ def call_llm(
             max_tokens=max_tokens,
             timeout=timeout,
         )
-    if backend == "grok":
-        resolved = model or os.environ.get("GROK_MODEL", "grok-4.7")
-        _check_allowed_model(resolved)
-        return _call_grok_cli(
-            prompt=prompt,
-            system_prompt=system_prompt,
-            model=resolved,
-            timeout=timeout,
-        )
-    raise ValueError(f"Unknown LLM_BACKEND: {backend!r} (expected 'openai' or 'grok')")
+    return _call_grok_cli(
+        prompt=prompt,
+        system_prompt=system_prompt,
+        model=resolved,
+        timeout=timeout,
+    )

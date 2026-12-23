@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Tuple
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from llm import resolve_llm_config
 from perm_test import run_suite_permutation_test
 from stats import build_foundation_suite
 
@@ -39,7 +40,7 @@ BEST_GEN_FILE = DATA_DIR / "best_generator.py"
 # Runs inside a separate subprocess with cwd=workspace/ so generator.py can NEVER
 # inspect eval_server.py memory or X_val.
 _WORKER_SCRIPT = r"""
-import importlib.util, json, sys
+import importlib.util, json, random, sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -58,17 +59,21 @@ spec.loader.exec_module(mod)
 if not hasattr(mod, "generate_one"):
     raise RuntimeError("generator.py must define generate_one(x_train: list[str], seed: int) -> str")
 
+# Draw n independent 64-bit seeds upfront (reproducible across worker counts, prevents seed%k round-robin)
+rng = random.Random(base_seed)
+task_seeds = [rng.getrandbits(64) for _ in range(n)]
+
 results = [""] * n
 with ThreadPoolExecutor(max_workers=max_workers) as pool:
-    futs = {pool.submit(mod.generate_one, x_train, base_seed + i): i for i in range(n)}
+    futs = {pool.submit(mod.generate_one, x_train, task_seeds[i]): i for i in range(n)}
     for fut in as_completed(futs):
         idx = futs[fut]
         out = fut.result()
         if not isinstance(out, str) or not out.strip():
-            raise RuntimeError(f"generate_one returned empty/non-string for seed {base_seed + idx}")
+            raise RuntimeError(f"generate_one returned empty/non-string for index {idx} (seed {task_seeds[idx]})")
         results[idx] = out.strip()
 
-print(json.dumps(results, ensure_ascii=False))
+print(json.dumps({"task_seeds": task_seeds, "tasks": results}, ensure_ascii=False))
 """
 
 
@@ -79,7 +84,7 @@ def sample_isolated(
     base_seed: int,
     max_workers: int,
     timeout: int = 900,
-) -> List[str]:
+) -> Tuple[List[str], List[int]]:
     """Generate n independent tasks by running generator.py in an isolated subprocess."""
     payload = json.dumps(
         {
@@ -100,11 +105,11 @@ def sample_isolated(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Generator subprocess failed:\n{proc.stderr.strip()}")
-    # Parse the last non-empty JSON line in case generator printed debug output
     stdout_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
     if not stdout_lines:
         raise RuntimeError("Generator subprocess produced no output")
-    return json.loads(stdout_lines[-1])
+    data = json.loads(stdout_lines[-1])
+    return data["tasks"], data["task_seeds"]
 
 
 def evaluate_once(
@@ -116,15 +121,34 @@ def evaluate_once(
     n_perms: int,
     max_workers: int,
     alpha: float = 0.10,
+    save_batch_path: Path = None,
+    batch_meta: Dict[str, Any] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     t0 = time.time()
-    x_synth = sample_isolated(
+    x_synth, task_seeds = sample_isolated(
         gen_path=gen_path,
         x_train=x_train,
         n=n_synth,
         base_seed=base_seed,
         max_workers=max_workers,
     )
+    # Persist paid batch BEFORE scoring so it is never lost if metrics/embeddings fail
+    if save_batch_path is not None:
+        save_batch_path.parent.mkdir(parents=True, exist_ok=True)
+        save_batch_path.write_text(
+            json.dumps(
+                {
+                    **(batch_meta or {}),
+                    "base_seed": base_seed,
+                    "task_seeds": task_seeds,
+                    "tasks": x_synth,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
     suite = build_foundation_suite()
     res = run_suite_permutation_test(
         suite=suite,
@@ -145,6 +169,7 @@ def evaluate_once(
         "p_global": res.p_global,
         "min_p": res.min_p,
         "passed_global": res.p_global >= alpha,
+        "batch_file": str(save_batch_path) if save_batch_path is not None else None,
         "stats": res.stats,
     }
     return report, x_synth
@@ -183,12 +208,7 @@ class EvalState:
         self.eval_count = 0
         self.best_p_global = -1.0
         self.best_eds: List[float] = []
-        self.llm_config = {
-            "llm_backend": os.environ.get("LLM_BACKEND")
-            or ("openai" if os.environ.get("LLM_BASE_URL") else "grok"),
-            "llm_model": os.environ.get("LLM_MODEL") or os.environ.get("GROK_MODEL", "grok-4.7"),
-            "llm_allowed_models": os.environ.get("LLM_ALLOWED_MODELS"),
-        }
+        self.llm_config = resolve_llm_config()
 
     def _is_better(self, p_global: float, eds: List[float]) -> bool:
         if self.best_p_global < 0.0:
@@ -219,6 +239,9 @@ class EvalState:
             gen_code = self.gen_path.read_text(encoding="utf-8")
             self.run_dir.mkdir(parents=True, exist_ok=True)
 
+            code_sha256 = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
+            batch_path = self.run_dir / "batches" / f"search_attempt{attempt}_seed{base_seed}.json"
+
             try:
                 report, _ = evaluate_once(
                     gen_path=self.gen_path,
@@ -229,6 +252,14 @@ class EvalState:
                     n_perms=self.n_perms,
                     max_workers=self.max_workers,
                     alpha=self.alpha,
+                    save_batch_path=batch_path,
+                    batch_meta={
+                        "run_id": self.run_id,
+                        "phase": "search",
+                        "attempt_id": attempt,
+                        "generator_sha256": code_sha256,
+                        "llm_config": self.llm_config,
+                    },
                 )
             except Exception as exc:
                 with open(self.log_file, "a", encoding="utf-8") as f:
@@ -362,6 +393,8 @@ def main():
     parser.add_argument("--alpha", type=float, default=0.10)
     parser.add_argument("--run-once", action="store_true", help="Run a single evaluation and exit")
     parser.add_argument("--seed", type=int, default=90000, help="Base seed for --run-once")
+    parser.add_argument("--phase", default="confirmation", help="Phase label for --run-once batch metadata")
+    parser.add_argument("--save-batch", default="", help="Optional path to save the exact evaluated synthetic batch")
     parser.add_argument("--save-critic-sample", default="", help="Optional path to save a separate inspection batch")
     args = parser.parse_args()
 
@@ -370,6 +403,10 @@ def main():
     gen_path = Path(args.gen_path)
 
     if args.run_once:
+        llm_cfg = resolve_llm_config()
+        gen_code = gen_path.read_text(encoding="utf-8")
+        code_sha = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
+        batch_path = Path(args.save_batch) if args.save_batch else None
         report, _ = evaluate_once(
             gen_path=gen_path,
             x_train=x_train,
@@ -379,18 +416,42 @@ def main():
             n_perms=args.n_perms,
             max_workers=args.max_workers,
             alpha=args.alpha,
+            save_batch_path=batch_path,
+            batch_meta={
+                "phase": args.phase,
+                "generator_path": str(gen_path),
+                "generator_sha256": code_sha,
+                "llm_config": llm_cfg,
+            },
         )
+        report["phase"] = args.phase
+        report["generator_sha256"] = code_sha
+        report["llm_config"] = llm_cfg
         print(json.dumps(report, indent=2))
         if args.save_critic_sample:
-            critic_tasks = sample_isolated(
+            critic_tasks, critic_seeds = sample_isolated(
                 gen_path=gen_path,
                 x_train=x_train,
                 n=len(x_train),
-                base_seed=args.seed + 50000,
+                base_seed=args.seed + 100000,
                 max_workers=args.max_workers,
             )
             out = Path(args.save_critic_sample)
-            out.write_text(json.dumps(critic_tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                json.dumps(
+                    {
+                        "phase": "critic_sample",
+                        "base_seed": args.seed + 100000,
+                        "task_seeds": critic_seeds,
+                        "generator_sha256": code_sha,
+                        "tasks": critic_tasks,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
             print(f"Saved {len(critic_tasks)} independent Phase-2 inspection tasks -> {out}", file=sys.stderr)
         return
 

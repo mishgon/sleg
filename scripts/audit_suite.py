@@ -133,7 +133,7 @@ def main():
     # 3. Optional empirical G_0 baseline diagnostic (never asserted to fail)
     if args.eval_g0:
         print(f"=== Diagnostic: Immutable Baseline G_0 (scripts/g0_baseline.py, n_synth={args.n_synth} vs X_val) ===")
-        x_g0 = sample_isolated(
+        x_g0, _ = sample_isolated(
             gen_path=ROOT / "scripts" / "g0_baseline.py",
             x_train=x_train,
             n=args.n_synth,
