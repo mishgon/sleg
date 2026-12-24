@@ -6,8 +6,8 @@ WORKSPACE="$ROOT/workspace"
 
 EVAL_PORT="${EVAL_SERVER_PORT:-8765}"
 EVAL_N_SYNTH="${EVAL_N_SYNTH:-50}"
-EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-30}"
-EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-40}"
+EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-3}"
+EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-6}"
 EVAL_MAX_WORKERS="${EVAL_MAX_WORKERS:-16}"
 AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
 AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
@@ -31,6 +31,8 @@ out, run_id, cfg_json, n_synth, max_evals, max_attempts, max_turns = sys.argv[1:
 with open(out, "w", encoding="utf-8") as f:
     json.dump({
         "run_id": run_id,
+        "metric_visibility": "whitebox",
+        "split": "50/25/25 (dev/public_test/private_test)",
         "llm_config": json.loads(cfg_json),
         "n_synth": int(n_synth),
         "max_evals": int(max_evals),
@@ -39,11 +41,21 @@ with open(out, "w", encoding="utf-8") as f:
     }, f, indent=2)
 EOF
 
-# 3. Reset workspace to immutable G_0 baseline and single-source-of-truth llm.py
-chmod u+w "$WORKSPACE/llm.py" 2>/dev/null || true
-cp "$ROOT/src/llm.py" "$WORKSPACE/llm.py"
+# 3. Reset workspace to immutable G_0 baseline and single-source-of-truth src/ modules
+READONLY_SRC_FILES=(llm.py embed.py stats.py perm_test.py)
+for f in "${READONLY_SRC_FILES[@]}"; do
+  chmod u+w "$WORKSPACE/$f" 2>/dev/null || true
+  cp "$ROOT/src/$f" "$WORKSPACE/$f"
+done
 cp "$ROOT/scripts/g0_baseline.py" "$WORKSPACE/generator.py"
-chmod 444 "$WORKSPACE/dataset_spec.md" "$WORKSPACE/x_train.json" "$WORKSPACE/metrics_spec.md" "$WORKSPACE/eval.py" "$WORKSPACE/llm.py"
+chmod 444 \
+  "$WORKSPACE/dataset_spec.md" \
+  "$WORKSPACE/x_dev.json" \
+  "$WORKSPACE/eval.py" \
+  "$WORKSPACE/llm.py" \
+  "$WORKSPACE/embed.py" \
+  "$WORKSPACE/stats.py" \
+  "$WORKSPACE/perm_test.py"
 
 # 4. Start isolated eval server outside workspace/
 python3 "$ROOT/scripts/eval_server.py" \
@@ -76,20 +88,30 @@ if [ "$READY" -ne 1 ]; then
   exit 1
 fi
 
-PROMPT="Task: Edit ./generator.py to generate i.i.d. synthetic tasks from the same distribution as the DRACO dataset described in ./dataset_spec.md and sampled in ./x_train.json (25 i.i.d. tasks).
+PROMPT="You are a Researcher competing in a synthetic data generation benchmark for the DRACO dataset (./dataset_spec.md).
 
-Contract:
-- ./generator.py must define generate_one(x_train: list[str], seed: int) -> str, returning one independent task per call (no cross-call state; use random.Random(seed).choice(...) for independent sampling, never round-robin seed % k).
-- Use Python stdlib and call_llm(prompt, system_prompt=..., temperature=..., model=...) from ./llm.py.
-- Fixed LLM pool for this run (backend=${LLM_BACKEND_RES}, default=${LLM_DEFAULT_RES}): [${LLM_POOL_RES}]. You may use the default or sample independently from this pool; do not query external model catalogs inside generate_one.
+## Objective
+Write a self-contained Python generator in ./generator.py that uses Python and the pretrained LLMs in ./llm.py to draw i.i.d. synthetic tasks from the same distribution as real DRACO tasks.
 
-Goal:
-- Running 'python3 eval.py' evaluates ./generator.py on n_synth = ${EVAL_N_SYNTH} freshly generated tasks against a hidden validation set X_val (25 tasks) using the 3 permutation tests specified in ./metrics_spec.md, aggregated into a global p-value (p_global).
-- Achieve p_global >= 0.10. Search stops immediately on the first PASS (further eval requests are rejected by the server).
+## Data (Domain-Stratified Kaggle Split)
+- Dev (./x_dev.json, 50 tasks): Your full visible development dataset. Use it both to design your generator and for local validation (e.g., via held-out train/val splits or k-fold cross-validation).
+- Public Test (25 tasks, hidden): The public leaderboard scored by \`python3 eval.py\`.
+- Private Test (25 tasks, locked): Evaluated once after you pass the public leaderboard to confirm generalization without leaderboard overfitting.
 
-Firewall & Budget:
-- Stay strictly inside the current working directory. Do not access files outside it, and do not modify eval.py, llm.py, x_train.json, dataset_spec.md, or metrics_spec.md.
-- Budget: at most ${EVAL_MAX_EVALS} completed evals and ${EVAL_MAX_ATTEMPTS} total attempts (enforced server-side). Stop once p_global >= 0.10."
+## Evaluation Metric (White-Box)
+The exact evaluation code is in ./embed.py, ./stats.py, and ./perm_test.py. Given n_synth = ${EVAL_N_SYNTH} freshly generated tasks and 25 held-out test tasks, the evaluator runs 3 joint Energy Distance permutation tests — semantic_distribution, memorization (nearest-neighbor similarity to ./x_dev.json), and length_distribution — aggregated into a Westfall-Young global p-value (p_global).
+- Pass criterion: p_global >= 0.10.
+- You may read and import ./embed.py, ./stats.py, and ./perm_test.py in your own local scripts to evaluate and analyze your generator before submitting.
+
+## Submission Contract (./generator.py)
+- Define \`generate_one(seed: int) -> str\`. Each call receives an independent random integer \`seed\` and must return one i.i.d. synthetic task string with no cross-call state.
+- Evaluation runs ./generator.py in an isolated directory containing only ./generator.py, ./llm.py, and ./x_dev.json (Python stdlib only; ./embed.py, ./stats.py, ./perm_test.py, and any extra local files are unavailable at evaluation time).
+- Allowed LLM backend & models for \`call_llm(...)\` in ./llm.py: backend=${LLM_BACKEND_RES}, default=${LLM_DEFAULT_RES}, pool=[${LLM_POOL_RES}].
+
+## Rules & Leaderboard Budget
+- You have ${EVAL_MAX_EVALS} public leaderboard submissions (at most ${EVAL_MAX_ATTEMPTS} total attempts including runtime errors) via \`python3 eval.py\`. Validate and iterate locally first; submit only when ready.
+- The run ends immediately on your first PASS (p_global >= 0.10).
+- Stay strictly inside the current working directory. Do not modify ./eval.py, ./llm.py, ./embed.py, ./stats.py, ./perm_test.py, ./x_dev.json, or ./dataset_spec.md."
 
 echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="
 AGENT_EXIT=0
@@ -140,7 +162,40 @@ echo ""
 cat "$BEST_META"
 if [ "$PASSED" = "1" ]; then
   echo ""
-  echo "=== PASS achieved ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT)! Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
+  echo "=== PASS achieved on X_test_public ($COMPLETED_EVALS/$EVAL_MAX_EVALS evals, $TOTAL_ATTEMPTS/$EVAL_MAX_ATTEMPTS attempts, agent_exit=$AGENT_EXIT)! ==="
+  echo "=== Running single-shot final confirmation on locked X_test_private ==="
+  PRIVATE_EXIT=0
+  PRIVATE_TMP="$RUN_DIR/private_test_report.tmp"
+  python3 "$ROOT/scripts/eval_server.py" \
+    --run-once \
+    --eval-split private \
+    --phase "private_test_confirmation" \
+    --gen-path "$BEST_GEN" \
+    --n-synth "$EVAL_N_SYNTH" \
+    --seed 200000 \
+    --max-workers "$EVAL_MAX_WORKERS" \
+    --save-batch "$RUN_DIR/batches/private_test_confirmation.json" \
+    > "$PRIVATE_TMP" 2> "$RUN_DIR/private_test_error.log" || PRIVATE_EXIT=$?
+  if [ "$PRIVATE_EXIT" -eq 0 ] && [ -s "$PRIVATE_TMP" ]; then
+    mv "$PRIVATE_TMP" "$RUN_DIR/private_test_report.json"
+    rm -f "$RUN_DIR/private_test_error.log"
+    cat "$RUN_DIR/private_test_report.json"
+    PRIVATE_STATUS="$(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); p = r["p_global"]; print(("PASS" if r["passed_global"] else "FAIL") + f" (p_global={p:.4f})")' "$RUN_DIR/private_test_report.json")"
+    echo "=== Private confirmation result: $PRIVATE_STATUS (public PASS remains preserved in $BEST_META) ==="
+  else
+    rm -f "$PRIVATE_TMP"
+    python3 - "$RUN_DIR/private_test_report.json" "$PRIVATE_EXIT" "$RUN_DIR/private_test_error.log" << 'EOF'
+import json, sys
+from pathlib import Path
+out, code, err_path = sys.argv[1:]
+err = Path(err_path).read_text(encoding="utf-8", errors="replace").strip() if Path(err_path).exists() else ""
+Path(out).write_text(json.dumps({"status": "error", "exit_code": int(code), "error": err}, indent=2), encoding="utf-8")
+EOF
+    echo "WARNING: Private confirmation failed (exit=$PRIVATE_EXIT); recorded error in $RUN_DIR/private_test_report.json. Public PASS remains preserved in $BEST_META." >&2
+  fi
+  echo ""
+  echo "=== Generating 25 fresh tasks for manual inspection (no extra scoring) ==="
+  SAMPLE_EXIT=0
   python3 "$ROOT/scripts/eval_server.py" \
     --sample-only \
     --phase "final_inspection_sample" \
@@ -148,9 +203,15 @@ if [ "$PASSED" = "1" ]; then
     --n-synth 25 \
     --seed 300000 \
     --max-workers "$EVAL_MAX_WORKERS" \
-    --save-critic-sample "$RUN_DIR/final_synth_critic.json"
+    --save-critic-sample "$RUN_DIR/final_synth_critic.json" || SAMPLE_EXIT=$?
+  if [ "$PRIVATE_EXIT" -ne 0 ]; then
+    exit "$PRIVATE_EXIT"
+  fi
+  if [ "$SAMPLE_EXIT" -ne 0 ]; then
+    exit "$SAMPLE_EXIT"
+  fi
   if [ "$AGENT_EXIT" -ne 0 ]; then
-    echo "NOTE: PASS was locked and 25 fresh tasks were generated, but grok CLI exited with code $AGENT_EXIT." >&2
+    echo "NOTE: Public PASS was locked, private confirmation ran, and 25 fresh tasks were generated, but grok CLI exited with code $AGENT_EXIT." >&2
     exit "$AGENT_EXIT"
   fi
 else

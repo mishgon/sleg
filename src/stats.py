@@ -3,7 +3,7 @@
 Every test in F_0 (and every future Critic) is a feature map f: X -> R^d (d >= 1)
 paired with the unbiased U-statistic Energy Distance ED(f_# P, f_# Q):
   1. semantic_distribution : f(x) = L2-normalized embedding(x) in R^D
-  2. memorization          : f(x) = max_{t in X_train} cos(embed(x), embed(t)) in R^1
+  2. memorization          : f(x) = max_{t in X_ref} cos(embed(x), embed(t)) in R^1
   3. length_distribution   : f(x) = word_count(x) in R^1
 """
 
@@ -56,22 +56,22 @@ def build_foundation_suite(
             cache[key] = embed(pooled)
         return cache[key]
 
-    def _get_train_embs(x_train: Sequence[str]) -> np.ndarray:
-        key = ("train", tuple(x_train))
+    def _get_ref_embs(x_ref: Sequence[str]) -> np.ndarray:
+        key = ("ref", tuple(x_ref))
         if key not in cache:
-            cache[key] = embed(x_train)
+            cache[key] = embed(x_ref)
         return cache[key]
 
-    def prep_semantic_dist(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
+    def prep_semantic_dist(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
         return pairwise_euclidean(_get_pooled_embs(pooled))
 
-    def prep_memorization(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
+    def prep_memorization(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
         embs = _get_pooled_embs(pooled)
-        train_embs = _get_train_embs(x_train)
-        max_sim = np.max(embs @ train_embs.T, axis=1)
+        ref_embs = _get_ref_embs(x_ref)
+        max_sim = np.max(embs @ ref_embs.T, axis=1)
         return pairwise_euclidean(max_sim)
 
-    def prep_length_dist(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
+    def prep_length_dist(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
         counts = np.array([float(len(t.split())) for t in pooled], dtype=np.float64)
         return pairwise_euclidean(counts)
 
@@ -84,7 +84,7 @@ def build_foundation_suite(
         ),
         TestStatistic(
             name="memorization",
-            description="Full distribution of nearest-neighbor semantic similarity to X_train matches held-out real tasks.",
+            description="Full distribution of nearest-neighbor semantic similarity to X_ref matches held-out real tasks.",
             prepare=prep_memorization,
             stat=energy_distance_from_matrix,
         ),
@@ -102,9 +102,9 @@ def make_critic_stat(
     description: str,
     featurize_fn: Callable[[str, Sequence[str]], Union[float, Sequence[float], np.ndarray]],
 ) -> TestStatistic:
-    """Turn any feature map f(x, x_train) -> R^d (d >= 1) into an Energy Distance TestStatistic."""
-    def _prep(pooled: Sequence[str], x_train: Sequence[str]) -> np.ndarray:
-        feats = [np.asarray(featurize_fn(x, x_train), dtype=np.float64) for x in pooled]
+    """Turn any feature map f(x, x_ref) -> R^d (d >= 1) into an Energy Distance TestStatistic."""
+    def _prep(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
+        feats = [np.asarray(featurize_fn(x, x_ref), dtype=np.float64) for x in pooled]
         arr = np.stack(feats, axis=0)
         return pairwise_euclidean(arr)
 

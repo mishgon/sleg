@@ -3,15 +3,26 @@
 Used as the clean starting point for workspace/generator.py and for --eval-g0 diagnostics.
 """
 
+import json
+import random
+from pathlib import Path
+
 from llm import call_llm
 
+_X_DEV = [
+    row["problem"]
+    for row in json.loads((Path(__file__).resolve().parent / "x_dev.json").read_text(encoding="utf-8"))
+]
 
-def generate_one(x_train: list, seed: int) -> str:
+
+def generate_one(seed: int) -> str:
+    rng = random.Random(seed)
+    sample = rng.sample(_X_DEV, min(25, len(_X_DEV)))
     examples = "\n\n".join(
-        f"--- Example {i+1} ---\n{task}" for i, task in enumerate(x_train)
+        f"--- Example {i+1} ---\n{task}" for i, task in enumerate(sample)
     )
     prompt = (
-        "Below are 25 i.i.d. user requests sampled from a specific domain.\n\n"
+        f"Below are {len(sample)} i.i.d. user requests sampled from a specific domain.\n\n"
         f"{examples}\n\n"
         "Generate ONE new, independent user request drawn from the exact same domain "
         "and distribution.\n"

@@ -2,13 +2,14 @@
 """Hard-firewall evaluation server for Phase 1.
 
 Security & statistical guarantees:
-  - Holds X_val strictly outside workspace/ (never visible to the agent).
-  - Executes workspace/generator.py inside an isolated subprocess that receives ONLY
-    x_train via stdin and returns ONLY generated task strings via stdout.
+  - Holds X_test_public and X_test_private strictly outside workspace/ (never visible to the Researcher).
+  - Stages generator.py in a clean temporary directory containing ONLY {generator.py, llm.py, x_dev.json}
+    with EMBED_* and PYTHONPATH stripped, enforcing single-file self-containment and metric isolation by construction.
   - Controls seed, n_synth, and max_evals strictly server-side.
-  - Computes exact joint permutation tests + Westfall-Young min-p (`p_global`) on F_0.
-  - Logs every eval + generator.py snapshot to data/eval_log.jsonl and tracks the best
-    generator automatically in data/best_generator.py.
+  - Computes exact joint permutation tests + Westfall-Young min-p (`p_global`) on F_0,
+    with `memorization` conditioned on the full visible dev set (`x_dev.json`).
+  - Logs every submission + generator.py snapshot to data/runs/<run_id>/eval_log.jsonl and tracks the best
+    generator automatically in data/runs/<run_id>/best_generator.py.
 
 Can also be invoked with `--run-once --n-synth 100` for standalone verification.
 """
@@ -17,8 +18,10 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -37,8 +40,8 @@ WORKSPACE_DIR = ROOT / "workspace"
 LOG_FILE = DATA_DIR / "eval_log.jsonl"
 BEST_GEN_FILE = DATA_DIR / "best_generator.py"
 
-# Runs inside a separate subprocess with cwd=workspace/ so generator.py can NEVER
-# inspect eval_server.py memory or X_val.
+# Runs inside a fresh temporary directory containing ONLY {generator.py, llm.py, x_dev.json}
+# with EMBED_* and PYTHONPATH stripped, so generator.py is self-contained and isolated by construction.
 _WORKER_SCRIPT = r"""
 import importlib.util, json, random, sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -46,26 +49,26 @@ from pathlib import Path
 
 payload = json.loads(sys.stdin.read())
 gen_path = Path(payload["gen_path"])
-x_train = payload["x_train"]
 n = int(payload["n"])
 base_seed = int(payload["base_seed"])
 max_workers = int(payload["max_workers"])
 
+sys.path.insert(0, str(gen_path.parent))
 spec = importlib.util.spec_from_file_location("candidate_generator", str(gen_path))
 if spec is None or spec.loader is None:
     raise RuntimeError(f"Could not load {gen_path}")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 if not hasattr(mod, "generate_one"):
-    raise RuntimeError("generator.py must define generate_one(x_train: list[str], seed: int) -> str")
+    raise RuntimeError("generator.py must define generate_one(seed: int) -> str")
 
-# Draw n independent 64-bit seeds upfront (reproducible across worker counts, prevents seed%k round-robin)
+# Draw n independent 64-bit seeds upfront (reproducible across worker counts)
 rng = random.Random(base_seed)
 task_seeds = [rng.getrandbits(64) for _ in range(n)]
 
 results = [""] * n
 with ThreadPoolExecutor(max_workers=max_workers) as pool:
-    futs = {pool.submit(mod.generate_one, x_train, task_seeds[i]): i for i in range(n)}
+    futs = {pool.submit(mod.generate_one, task_seeds[i]): i for i in range(n)}
     for fut in as_completed(futs):
         idx = futs[fut]
         out = fut.result()
@@ -79,30 +82,38 @@ print(json.dumps({"task_seeds": task_seeds, "tasks": results}, ensure_ascii=Fals
 
 def sample_isolated(
     gen_path: Path,
-    x_train: List[str],
     n: int,
     base_seed: int,
     max_workers: int,
     timeout: int = 900,
 ) -> Tuple[List[str], List[int]]:
-    """Generate n independent tasks by running generator.py in an isolated subprocess."""
-    payload = json.dumps(
-        {
-            "gen_path": str(gen_path.resolve()),
-            "x_train": x_train,
-            "n": n,
-            "base_seed": base_seed,
-            "max_workers": max_workers,
-        }
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", _WORKER_SCRIPT],
-        input=payload,
-        capture_output=True,
-        text=True,
-        cwd=str(WORKSPACE_DIR),
-        timeout=timeout,
-    )
+    """Generate n independent tasks by running generator.py in a clean staged directory."""
+    with tempfile.TemporaryDirectory(prefix="sleg_eval_") as tmp_dir:
+        stage = Path(tmp_dir)
+        staged_gen = stage / "generator.py"
+        shutil.copyfile(gen_path, staged_gen)
+        shutil.copyfile(ROOT / "src" / "llm.py", stage / "llm.py")
+        shutil.copyfile(DATA_DIR / "x_dev.json", stage / "x_dev.json")
+
+        payload = json.dumps(
+            {
+                "gen_path": str(staged_gen),
+                "n": n,
+                "base_seed": base_seed,
+                "max_workers": max_workers,
+            }
+        )
+        blocked_env = {"EMBED_BASE_URL", "EMBED_API_KEY", "EMBED_MODEL", "PYTHONPATH"}
+        worker_env = {k: v for k, v in os.environ.items() if k not in blocked_env}
+        proc = subprocess.run(
+            [sys.executable, "-c", _WORKER_SCRIPT],
+            input=payload,
+            capture_output=True,
+            text=True,
+            cwd=str(stage),
+            env=worker_env,
+            timeout=timeout,
+        )
     if proc.returncode != 0:
         raise RuntimeError(f"Generator subprocess failed:\n{proc.stderr.strip()}")
     stdout_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
@@ -114,8 +125,8 @@ def sample_isolated(
 
 def evaluate_once(
     gen_path: Path,
-    x_train: List[str],
-    x_val: List[str],
+    x_ref: List[str],
+    x_real: List[str],
     n_synth: int,
     base_seed: int,
     n_perms: int,
@@ -127,7 +138,6 @@ def evaluate_once(
     t0 = time.time()
     x_synth, task_seeds = sample_isolated(
         gen_path=gen_path,
-        x_train=x_train,
         n=n_synth,
         base_seed=base_seed,
         max_workers=max_workers,
@@ -153,8 +163,8 @@ def evaluate_once(
     res = run_suite_permutation_test(
         suite=suite,
         x_synth=x_synth,
-        x_val=x_val,
-        x_train=x_train,
+        x_real=x_real,
+        x_ref=x_ref,
         n_perms=n_perms,
         seed=42,
         alpha=alpha,
@@ -163,7 +173,7 @@ def evaluate_once(
     report = {
         "seed": base_seed,
         "n_synth": res.n_synth,
-        "n_val": res.n_val,
+        "n_real": res.n_real,
         "n_perms": res.n_perms,
         "elapsed_sec": elapsed,
         "p_global": res.p_global,
@@ -181,8 +191,8 @@ class EvalState:
         gen_path: Path,
         run_dir: Path,
         run_id: str,
-        x_train: List[str],
-        x_val: List[str],
+        x_ref: List[str],
+        x_real: List[str],
         n_synth: int,
         n_perms: int,
         max_workers: int,
@@ -196,8 +206,8 @@ class EvalState:
         self.log_file = run_dir / "eval_log.jsonl"
         self.best_gen_file = run_dir / "best_generator.py"
         self.best_meta_file = run_dir / "best_metadata.json"
-        self.x_train = x_train
-        self.x_val = x_val
+        self.x_ref = x_ref
+        self.x_real = x_real
         self.n_synth = n_synth
         self.n_perms = n_perms
         self.max_workers = max_workers
@@ -252,8 +262,8 @@ class EvalState:
             try:
                 report, _ = evaluate_once(
                     gen_path=self.gen_path,
-                    x_train=self.x_train,
-                    x_val=self.x_val,
+                    x_ref=self.x_ref,
+                    x_real=self.x_real,
                     n_synth=self.n_synth,
                     base_seed=base_seed,
                     n_perms=self.n_perms,
@@ -346,7 +356,7 @@ class EvalState:
                 "max_evals": self.max_evals,
                 "seed": report["seed"],
                 "n_synth": report["n_synth"],
-                "n_val": report["n_val"],
+                "n_real": report["n_real"],
                 "elapsed_sec": report["elapsed_sec"],
                 "p_global": report["p_global"],
                 "passed_global": report["passed_global"],
@@ -401,9 +411,15 @@ def main():
     parser.add_argument("--n-synth", type=int, default=int(os.environ.get("EVAL_N_SYNTH", "50")))
     parser.add_argument("--n-perms", type=int, default=1000)
     parser.add_argument("--max-workers", type=int, default=int(os.environ.get("EVAL_MAX_WORKERS", "16")))
-    parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "30")))
-    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("EVAL_MAX_ATTEMPTS", "40")))
+    parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "3")))
+    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("EVAL_MAX_ATTEMPTS", "6")))
     parser.add_argument("--alpha", type=float, default=0.10)
+    parser.add_argument(
+        "--eval-split",
+        choices=["public", "private"],
+        default="public",
+        help="Hidden test split to evaluate against (default: public -> x_test_public.json)",
+    )
     parser.add_argument("--run-once", action="store_true", help="Run a single evaluation and exit")
     parser.add_argument("--sample-only", action="store_true", help="Generate and save fresh tasks only (no scoring)")
     parser.add_argument("--seed", type=int, default=300000, help="Base seed for --run-once or --sample-only")
@@ -412,8 +428,9 @@ def main():
     parser.add_argument("--save-critic-sample", default="", help="Optional path to save a separate inspection batch")
     args = parser.parse_args()
 
-    x_train = [r["problem"] for r in json.loads((DATA_DIR / "x_train.json").read_text(encoding="utf-8"))]
-    x_val = [r["problem"] for r in json.loads((DATA_DIR / "x_val.json").read_text(encoding="utf-8"))]
+    x_ref = [r["problem"] for r in json.loads((DATA_DIR / "x_dev.json").read_text(encoding="utf-8"))]
+    eval_split_file = DATA_DIR / ("x_test_public.json" if args.eval_split == "public" else "x_test_private.json")
+    x_real = [r["problem"] for r in json.loads(eval_split_file.read_text(encoding="utf-8"))]
     gen_path = Path(args.gen_path)
 
     if args.sample_only:
@@ -422,7 +439,6 @@ def main():
         code_sha = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
         tasks, task_seeds = sample_isolated(
             gen_path=gen_path,
-            x_train=x_train,
             n=args.n_synth,
             base_seed=args.seed,
             max_workers=args.max_workers,
@@ -455,8 +471,8 @@ def main():
         batch_path = Path(args.save_batch) if args.save_batch else None
         report, _ = evaluate_once(
             gen_path=gen_path,
-            x_train=x_train,
-            x_val=x_val,
+            x_ref=x_ref,
+            x_real=x_real,
             n_synth=args.n_synth,
             base_seed=args.seed,
             n_perms=args.n_perms,
@@ -465,20 +481,21 @@ def main():
             save_batch_path=batch_path,
             batch_meta={
                 "phase": args.phase,
+                "eval_split": args.eval_split,
                 "generator_path": str(gen_path),
                 "generator_sha256": code_sha,
                 "llm_config": llm_cfg,
             },
         )
         report["phase"] = args.phase
+        report["eval_split"] = args.eval_split
         report["generator_sha256"] = code_sha
         report["llm_config"] = llm_cfg
         print(json.dumps(report, indent=2))
         if args.save_critic_sample:
             critic_tasks, critic_seeds = sample_isolated(
                 gen_path=gen_path,
-                x_train=x_train,
-                n=len(x_train),
+                n=len(x_real),
                 base_seed=args.seed + 100000,
                 max_workers=args.max_workers,
             )
@@ -498,7 +515,7 @@ def main():
                 ),
                 encoding="utf-8",
             )
-            print(f"Saved {len(critic_tasks)} independent Phase-2 inspection tasks -> {out}", file=sys.stderr)
+            print(f"Saved {len(critic_tasks)} independent inspection tasks -> {out}", file=sys.stderr)
         return
 
     run_id = Path(args.run_dir).name if args.run_dir else time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -508,8 +525,8 @@ def main():
         gen_path=gen_path,
         run_dir=run_dir,
         run_id=run_id,
-        x_train=x_train,
-        x_val=x_val,
+        x_ref=x_ref,
+        x_real=x_real,
         n_synth=args.n_synth,
         n_perms=args.n_perms,
         max_workers=args.max_workers,
@@ -520,7 +537,8 @@ def main():
     server = HTTPServer((args.host, args.port), make_handler(state))
     print(
         f"[eval_server] Listening on http://{args.host}:{args.port} "
-        f"(n_synth={args.n_synth}, n_val={len(x_val)}, max_evals={args.max_evals}, max_workers={args.max_workers})",
+        f"(split={args.eval_split}, n_synth={args.n_synth}, n_real={len(x_real)}, "
+        f"max_evals={args.max_evals}, max_workers={args.max_workers})",
         flush=True,
     )
     try:
