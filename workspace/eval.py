@@ -27,7 +27,7 @@ def main():
     status_global = "PASS" if report["passed_global"] else "FAIL"
     print(
         f"EVAL {report['eval_index']}/{report['max_evals']} "
-        f"(seed={report['seed']}, n_synth={report['n_synth']}, {report['elapsed_sec']}s): "
+        f"(attempt={report['attempt_id']}, seed={report['seed']}, n_synth={report['n_synth']}, {report['elapsed_sec']}s): "
         f"p_global={report['p_global']:.4f} [{status_global}]"
     )
     for s in report["stats"]:

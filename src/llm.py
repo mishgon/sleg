@@ -30,8 +30,8 @@ def resolve_llm_config() -> dict:
       - backend: LLM_BACKEND if set, else "openai" if LLM_BASE_URL is set, else "grok".
       - default_model: LLM_MODEL (required for openai), or GROK_MODEL (default "grok-4.7").
       - allowed_models: if LLM_ALLOWED_MODELS is set, parsed/deduplicated (must be non-empty
-        and must contain default_model). If unset, defaults to [default_model] so the search
-        space is explicitly bounded unless LLM_UNRESTRICTED=1.
+        and must contain default_model). If unset, defaults to [default_model] so the model
+        pool is explicitly bounded.
     """
     backend = os.environ.get("LLM_BACKEND")
     if not backend:

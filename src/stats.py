@@ -17,12 +17,15 @@ from perm_test import TestStatistic
 
 def pairwise_euclidean(vecs: np.ndarray) -> np.ndarray:
     """Compute (N, N) Euclidean distance matrix for an (N, D) float64 array with exact zero diagonal."""
+    if not np.all(np.isfinite(vecs)):
+        raise ValueError("Non-finite feature values in pairwise_euclidean")
     if vecs.ndim == 1:
         dist = np.abs(vecs[:, None] - vecs[None, :])
         np.fill_diagonal(dist, 0.0)
         return dist
-    sq = np.sum(vecs * vecs, axis=1, keepdims=True)
-    dist2 = np.maximum(sq + sq.T - 2.0 * (vecs @ vecs.T), 0.0)
+    centered = vecs - np.mean(vecs, axis=0, keepdims=True)
+    sq = np.sum(centered * centered, axis=1, keepdims=True)
+    dist2 = np.maximum(sq + sq.T - 2.0 * (centered @ centered.T), 0.0)
     dist = np.sqrt(dist2)
     np.fill_diagonal(dist, 0.0)
     return dist
@@ -37,9 +40,11 @@ def energy_distance_from_matrix(dist: np.ndarray, idx_a: np.ndarray, idx_b: np.n
     """
     na = idx_a.shape[0]
     nb = idx_b.shape[0]
+    if na < 2 or nb < 2:
+        raise ValueError(f"Unbiased Energy Distance requires na >= 2 and nb >= 2 (got {na}, {nb})")
     cross = dist[np.ix_(idx_a, idx_b)].sum() / float(na * nb)
-    within_a = dist[np.ix_(idx_a, idx_a)].sum() / float(na * (na - 1)) if na > 1 else 0.0
-    within_b = dist[np.ix_(idx_b, idx_b)].sum() / float(nb * (nb - 1)) if nb > 1 else 0.0
+    within_a = dist[np.ix_(idx_a, idx_a)].sum() / float(na * (na - 1))
+    within_b = dist[np.ix_(idx_b, idx_b)].sum() / float(nb * (nb - 1))
     return float(2.0 * cross - within_a - within_b)
 
 
@@ -65,9 +70,17 @@ def build_foundation_suite(
     def prep_semantic_dist(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
         return pairwise_euclidean(_get_pooled_embs(pooled))
 
+    def _l2_unit(arr: np.ndarray) -> np.ndarray:
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Non-finite embedding values")
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        if np.any(norms == 0.0):
+            raise ValueError("Zero-norm embedding vector encountered")
+        return arr / norms
+
     def prep_memorization(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
-        embs = _get_pooled_embs(pooled)
-        ref_embs = _get_ref_embs(x_ref)
+        embs = _l2_unit(_get_pooled_embs(pooled))
+        ref_embs = _l2_unit(_get_ref_embs(x_ref))
         max_sim = np.max(embs @ ref_embs.T, axis=1)
         return pairwise_euclidean(max_sim)
 

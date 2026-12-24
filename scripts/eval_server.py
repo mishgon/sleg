@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Hard-firewall evaluation server for Phase 1.
+"""Isolated evaluation server for Phase 1.
 
-Security & statistical guarantees:
-  - Holds X_test_public and X_test_private strictly outside workspace/ (never visible to the Researcher).
-  - Stages generator.py in a clean temporary directory containing ONLY {generator.py, llm.py, x_dev.json}
-    with EMBED_* and PYTHONPATH stripped, enforcing single-file self-containment and metric isolation by construction.
-  - Controls seed, n_synth, and max_evals strictly server-side.
+Design & statistical guarantees (process/contract isolation for trusted-agent experiments;
+not an OS-level container sandbox):
+  - Holds X_test_public and X_test_private outside workspace/.
+  - Stages the exact submitted generator source string in a fresh temporary directory containing
+    ONLY {generator.py, llm.py, query-only x_dev.json} with EMBED_* and PYTHONPATH stripped,
+    enforcing single-file self-containment and metric isolation by construction.
+  - Controls seed, n_synth, and submission budget server-side.
   - Computes exact joint permutation tests + Westfall-Young min-p (`p_global`) on F_0,
     with `memorization` conditioned on the full visible dev set (`x_dev.json`).
-  - Logs every submission + generator.py snapshot to data/runs/<run_id>/eval_log.jsonl and tracks the best
-    generator automatically in data/runs/<run_id>/best_generator.py.
+  - Logs every submission + generator.py snapshot to data/runs/<run_id>/eval_log.jsonl and tracks
+    the best generator automatically in data/runs/<run_id>/best_generator.py.
 
 Can also be invoked with `--run-once --n-synth 100` for standalone verification.
 """
@@ -37,8 +39,6 @@ from stats import build_foundation_suite
 
 DATA_DIR = ROOT / "data"
 WORKSPACE_DIR = ROOT / "workspace"
-LOG_FILE = DATA_DIR / "eval_log.jsonl"
-BEST_GEN_FILE = DATA_DIR / "best_generator.py"
 
 # Runs inside a fresh temporary directory containing ONLY {generator.py, llm.py, x_dev.json}
 # with EMBED_* and PYTHONPATH stripped, so generator.py is self-contained and isolated by construction.
@@ -49,6 +49,7 @@ from pathlib import Path
 
 payload = json.loads(sys.stdin.read())
 gen_path = Path(payload["gen_path"])
+out_path = Path(payload["out_path"])
 n = int(payload["n"])
 base_seed = int(payload["base_seed"])
 max_workers = int(payload["max_workers"])
@@ -67,7 +68,9 @@ rng = random.Random(base_seed)
 task_seeds = [rng.getrandbits(64) for _ in range(n)]
 
 results = [""] * n
-with ThreadPoolExecutor(max_workers=max_workers) as pool:
+pool = ThreadPoolExecutor(max_workers=max_workers)
+failed = False
+try:
     futs = {pool.submit(mod.generate_one, task_seeds[i]): i for i in range(n)}
     for fut in as_completed(futs):
         idx = futs[fut]
@@ -75,29 +78,50 @@ with ThreadPoolExecutor(max_workers=max_workers) as pool:
         if not isinstance(out, str) or not out.strip():
             raise RuntimeError(f"generate_one returned empty/non-string for index {idx} (seed {task_seeds[idx]})")
         results[idx] = out.strip()
+except BaseException:
+    failed = True
+    pool.shutdown(wait=False, cancel_futures=True)
+    raise
+finally:
+    if not failed:
+        pool.shutdown(wait=True)
 
-print(json.dumps({"task_seeds": task_seeds, "tasks": results}, ensure_ascii=False))
+out_path.write_text(json.dumps({"task_seeds": task_seeds, "tasks": results}, ensure_ascii=False), encoding="utf-8")
 """
 
 
+def _query_only_dev_json() -> str:
+    rows = json.loads((DATA_DIR / "x_dev.json").read_text(encoding="utf-8"))
+    stripped = [{"id": r["id"], "domain": r["domain"], "problem": r["problem"]} for r in rows]
+    return json.dumps(stripped, indent=2, ensure_ascii=False)
+
+
 def sample_isolated(
-    gen_path: Path,
     n: int,
     base_seed: int,
     max_workers: int,
+    gen_path: Path = None,
+    gen_code: str = None,
     timeout: int = 900,
 ) -> Tuple[List[str], List[int]]:
-    """Generate n independent tasks by running generator.py in a clean staged directory."""
+    """Generate n independent tasks by running generator source in a clean staged directory."""
+    if gen_code is None:
+        if gen_path is None:
+            raise ValueError("Either gen_code or gen_path must be provided")
+        gen_code = gen_path.read_text(encoding="utf-8")
+
     with tempfile.TemporaryDirectory(prefix="sleg_eval_") as tmp_dir:
         stage = Path(tmp_dir)
         staged_gen = stage / "generator.py"
-        shutil.copyfile(gen_path, staged_gen)
+        result_file = stage / "__result.json"
+        staged_gen.write_text(gen_code, encoding="utf-8")
         shutil.copyfile(ROOT / "src" / "llm.py", stage / "llm.py")
-        shutil.copyfile(DATA_DIR / "x_dev.json", stage / "x_dev.json")
+        (stage / "x_dev.json").write_text(_query_only_dev_json(), encoding="utf-8")
 
         payload = json.dumps(
             {
                 "gen_path": str(staged_gen),
+                "out_path": str(result_file),
                 "n": n,
                 "base_seed": base_seed,
                 "max_workers": max_workers,
@@ -114,23 +138,23 @@ def sample_isolated(
             env=worker_env,
             timeout=timeout,
         )
-    if proc.returncode != 0:
-        raise RuntimeError(f"Generator subprocess failed:\n{proc.stderr.strip()}")
-    stdout_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    if not stdout_lines:
-        raise RuntimeError("Generator subprocess produced no output")
-    data = json.loads(stdout_lines[-1])
+        if proc.returncode != 0:
+            raise RuntimeError(f"Generator subprocess failed:\n{proc.stderr.strip()}")
+        if not result_file.exists():
+            raise RuntimeError("Generator subprocess did not write result file")
+        data = json.loads(result_file.read_text(encoding="utf-8"))
     return data["tasks"], data["task_seeds"]
 
 
 def evaluate_once(
-    gen_path: Path,
     x_ref: List[str],
     x_real: List[str],
     n_synth: int,
     base_seed: int,
     n_perms: int,
     max_workers: int,
+    gen_path: Path = None,
+    gen_code: str = None,
     alpha: float = 0.10,
     save_batch_path: Path = None,
     batch_meta: Dict[str, Any] = None,
@@ -138,6 +162,7 @@ def evaluate_once(
     t0 = time.time()
     x_synth, task_seeds = sample_isolated(
         gen_path=gen_path,
+        gen_code=gen_code,
         n=n_synth,
         base_seed=base_seed,
         max_workers=max_workers,
@@ -253,15 +278,16 @@ class EvalState:
             attempt = self.attempt_id
             next_eval_idx = self.eval_count + 1
             base_seed = 10000 + attempt * 1000
-            gen_code = self.gen_path.read_text(encoding="utf-8")
-            self.run_dir.mkdir(parents=True, exist_ok=True)
-
-            code_sha256 = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
+            gen_code = None
+            code_sha256 = None
             batch_path = self.run_dir / "batches" / f"search_attempt{attempt}_seed{base_seed}.json"
 
             try:
+                self.run_dir.mkdir(parents=True, exist_ok=True)
+                gen_code = self.gen_path.read_text(encoding="utf-8")
+                code_sha256 = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
                 report, _ = evaluate_once(
-                    gen_path=self.gen_path,
+                    gen_code=gen_code,
                     x_ref=self.x_ref,
                     x_real=self.x_real,
                     n_synth=self.n_synth,
@@ -279,6 +305,7 @@ class EvalState:
                     },
                 )
             except Exception as exc:
+                self.run_dir.mkdir(parents=True, exist_ok=True)
                 with open(self.log_file, "a", encoding="utf-8") as f:
                     f.write(
                         json.dumps(
@@ -289,6 +316,9 @@ class EvalState:
                                 "eval_index": None,
                                 "status": "error",
                                 "error": str(exc),
+                                "generator_sha256": code_sha256,
+                                "llm_config": self.llm_config,
+                                "batch_file": str(batch_path) if batch_path.exists() else None,
                                 "generator_code": gen_code,
                             }
                         )
@@ -307,7 +337,6 @@ class EvalState:
             report["eval_index"] = self.eval_count
             report["max_evals"] = self.max_evals
 
-            code_sha256 = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
             log_entry = {
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "run_id": self.run_id,
@@ -385,7 +414,15 @@ def make_handler(state: EvalState):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send(200, {"status": "ok", "eval_count": state.eval_count, "max_evals": state.max_evals})
+                self._send(
+                    200,
+                    {
+                        "status": "ok",
+                        "run_id": state.run_id,
+                        "eval_count": state.eval_count,
+                        "max_evals": state.max_evals,
+                    },
+                )
             else:
                 self._send(404, {"error": "not found"})
 
@@ -434,16 +471,19 @@ def main():
     gen_path = Path(args.gen_path)
 
     if args.sample_only:
+        out_str = args.save_critic_sample or args.save_batch
+        if not out_str:
+            parser.error("--sample-only requires --save-critic-sample or --save-batch")
+        out = Path(out_str)
         llm_cfg = resolve_llm_config()
         gen_code = gen_path.read_text(encoding="utf-8")
         code_sha = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
         tasks, task_seeds = sample_isolated(
-            gen_path=gen_path,
+            gen_code=gen_code,
             n=args.n_synth,
             base_seed=args.seed,
             max_workers=args.max_workers,
         )
-        out = Path(args.save_critic_sample or args.save_batch)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(
             json.dumps(
@@ -470,7 +510,7 @@ def main():
         code_sha = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
         batch_path = Path(args.save_batch) if args.save_batch else None
         report, _ = evaluate_once(
-            gen_path=gen_path,
+            gen_code=gen_code,
             x_ref=x_ref,
             x_real=x_real,
             n_synth=args.n_synth,
@@ -494,7 +534,7 @@ def main():
         print(json.dumps(report, indent=2))
         if args.save_critic_sample:
             critic_tasks, critic_seeds = sample_isolated(
-                gen_path=gen_path,
+                gen_code=gen_code,
                 n=len(x_real),
                 base_seed=args.seed + 100000,
                 max_workers=args.max_workers,
