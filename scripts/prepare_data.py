@@ -87,15 +87,19 @@ def main():
         out.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"Saved {len(data)} rows -> {out}")
 
-    # Copy x_dev.json and official HF dataset card into workspace/ (read-only)
+    # Copy query-only x_dev.json (excluding grading rubrics) and official HF dataset card into workspace/ (read-only)
+    x_dev_public = [
+        {"id": row["id"], "domain": row["domain"], "problem": row["problem"]}
+        for row in x_dev
+    ]
     write_readonly(
         WORKSPACE_DIR / "x_dev.json",
-        json.dumps(x_dev, indent=2, ensure_ascii=False),
+        json.dumps(x_dev_public, indent=2, ensure_ascii=False),
     )
     with urllib.request.urlopen(README_URL, timeout=60) as resp:
         readme_text = resp.read().decode("utf-8")
     write_readonly(WORKSPACE_DIR / "dataset_spec.md", readme_text)
-    print(f"Populated read-only x_dev.json and dataset_spec.md in {WORKSPACE_DIR}")
+    print(f"Populated read-only query-only x_dev.json and dataset_spec.md in {WORKSPACE_DIR}")
 
 
 if __name__ == "__main__":

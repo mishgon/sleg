@@ -47,6 +47,7 @@ for f in "${READONLY_SRC_FILES[@]}"; do
   chmod u+w "$WORKSPACE/$f" 2>/dev/null || true
   cp "$ROOT/src/$f" "$WORKSPACE/$f"
 done
+chmod u+w "$WORKSPACE/generator.py" 2>/dev/null || true
 cp "$ROOT/scripts/g0_baseline.py" "$WORKSPACE/generator.py"
 chmod 444 \
   "$WORKSPACE/dataset_spec.md" \
@@ -77,14 +78,19 @@ trap cleanup EXIT
 
 READY=0
 for _ in $(seq 1 30); do
-  if curl -sf "http://127.0.0.1:${EVAL_PORT}/health" >/dev/null; then
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "ERROR: eval_server (pid=$SERVER_PID) exited prematurely (is port ${EVAL_PORT} already in use?)" >&2
+    exit 1
+  fi
+  HEALTH_JSON="$(curl -sf "http://127.0.0.1:${EVAL_PORT}/health" 2>/dev/null || true)"
+  if [ -n "$HEALTH_JSON" ] && python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if d.get("run_id") == sys.argv[2] else 1)' "$HEALTH_JSON" "$RUN_ID" 2>/dev/null; then
     READY=1
     break
   fi
   sleep 0.5
 done
 if [ "$READY" -ne 1 ]; then
-  echo "ERROR: eval_server did not become healthy on port ${EVAL_PORT}" >&2
+  echo "ERROR: eval_server for run_id=${RUN_ID} did not become healthy on port ${EVAL_PORT}" >&2
   exit 1
 fi
 
@@ -176,21 +182,32 @@ if [ "$PASSED" = "1" ]; then
     --max-workers "$EVAL_MAX_WORKERS" \
     --save-batch "$RUN_DIR/batches/private_test_confirmation.json" \
     > "$PRIVATE_TMP" 2> "$RUN_DIR/private_test_error.log" || PRIVATE_EXIT=$?
+  PRIVATE_STATUS=""
   if [ "$PRIVATE_EXIT" -eq 0 ] && [ -s "$PRIVATE_TMP" ]; then
+    PRIVATE_STATUS="$(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); p = float(r["p_global"]); print(("PASS" if bool(r["passed_global"]) else "FAIL") + f" (p_global={p:.4f})")' "$PRIVATE_TMP" 2>/dev/null || true)"
+  fi
+  if [ "$PRIVATE_EXIT" -eq 0 ] && [ -n "$PRIVATE_STATUS" ]; then
     mv "$PRIVATE_TMP" "$RUN_DIR/private_test_report.json"
     rm -f "$RUN_DIR/private_test_error.log"
     cat "$RUN_DIR/private_test_report.json"
-    PRIVATE_STATUS="$(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); p = r["p_global"]; print(("PASS" if r["passed_global"] else "FAIL") + f" (p_global={p:.4f})")' "$RUN_DIR/private_test_report.json")"
     echo "=== Private confirmation result: $PRIVATE_STATUS (public PASS remains preserved in $BEST_META) ==="
   else
-    rm -f "$PRIVATE_TMP"
-    python3 - "$RUN_DIR/private_test_report.json" "$PRIVATE_EXIT" "$RUN_DIR/private_test_error.log" << 'EOF'
+    if [ "$PRIVATE_EXIT" -eq 0 ]; then
+      PRIVATE_EXIT=1
+    fi
+    python3 - "$RUN_DIR/private_test_report.json" "$PRIVATE_EXIT" "$RUN_DIR/private_test_error.log" "$PRIVATE_TMP" << 'EOF'
 import json, sys
 from pathlib import Path
-out, code, err_path = sys.argv[1:]
+out, code, err_path, tmp_path = sys.argv[1:]
 err = Path(err_path).read_text(encoding="utf-8", errors="replace").strip() if Path(err_path).exists() else ""
+raw = Path(tmp_path).read_text(encoding="utf-8", errors="replace").strip()[:500] if Path(tmp_path).exists() else ""
+if not err and raw:
+    err = f"Invalid private confirmation JSON output: {raw}"
+elif not err:
+    err = "Private confirmation produced empty output"
 Path(out).write_text(json.dumps({"status": "error", "exit_code": int(code), "error": err}, indent=2), encoding="utf-8")
 EOF
+    rm -f "$PRIVATE_TMP"
     echo "WARNING: Private confirmation failed (exit=$PRIVATE_EXIT); recorded error in $RUN_DIR/private_test_report.json. Public PASS remains preserved in $BEST_META." >&2
   fi
   echo ""

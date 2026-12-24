@@ -22,9 +22,9 @@ def generate_one(seed: int) -> str:
         f"--- Example {i+1} ---\n{task}" for i, task in enumerate(sample)
     )
     prompt = (
-        f"Below are {len(sample)} i.i.d. user requests sampled from a specific domain.\n\n"
+        f"Below are {len(sample)} i.i.d. user requests sampled from the DRACO dataset.\n\n"
         f"{examples}\n\n"
-        "Generate ONE new, independent user request drawn from the exact same domain "
+        "Generate ONE new, independent user request drawn from the exact same dataset "
         "and distribution.\n"
         "Output ONLY the user request itself, with no preamble, numbering, labels, or commentary."
     )

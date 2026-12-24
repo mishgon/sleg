@@ -43,19 +43,12 @@ def _upper_tail_rank_pvalues(col: np.ndarray, tol: float = 1e-12) -> np.ndarray:
     For each row b in 0..B:
         p[b] = #{b' in 0..B : col[b'] >= col[b] - tol} / (B + 1)
     """
+    if not np.all(np.isfinite(col)):
+        raise ValueError("Non-finite statistic values in permutation test column")
     n = col.shape[0]
-    order = np.argsort(-col, kind="mergesort")  # descending
-    sorted_vals = col[order]
-
-    counts = np.empty(n, dtype=np.float64)
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_vals[i] - sorted_vals[j] <= tol:
-            j += 1
-        counts[order[i:j]] = float(j)
-        i = j
-    return counts / float(n)
+    asc = np.sort(col)
+    first_ge = np.searchsorted(asc, col - tol, side="left")
+    return (n - first_ge).astype(np.float64) / float(n)
 
 
 def run_suite_permutation_test(
@@ -70,6 +63,14 @@ def run_suite_permutation_test(
     """Run a joint Monte Carlo permutation test + Westfall-Young rank-based min-p."""
     if not suite:
         raise ValueError("Test suite must be non-empty")
+    if n_perms < 1:
+        raise ValueError(f"n_perms must be >= 1, got {n_perms}")
+    if len(x_synth) < 2 or len(x_real) < 2:
+        raise ValueError(
+            f"x_synth and x_real must each have at least 2 items (got {len(x_synth)}, {len(x_real)})"
+        )
+    if len(x_ref) < 1:
+        raise ValueError("x_ref must be non-empty")
 
     n_s = len(x_synth)
     n_r = len(x_real)
@@ -94,6 +95,9 @@ def run_suite_permutation_test(
         idx_b = perm[n_s:]
         for j, st in enumerate(suite):
             mat[b, j] = float(st.stat(prepared[j], idx_a, idx_b))
+
+    if not np.all(np.isfinite(mat)):
+        raise ValueError("Non-finite statistic value encountered during permutation test")
 
     p_mat = np.empty_like(mat)
     for j in range(k):
