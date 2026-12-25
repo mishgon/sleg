@@ -159,7 +159,7 @@ if [ "$AGENT_CLI" = "codex" ]; then
     --no-read-memories \
     -C "$WORKSPACE" \
     "$PROMPT" << 'EOF' || AGENT_EXIT=$?
-import os, signal, subprocess, sys
+import os, signal, subprocess, sys, time
 
 timeout_sec = float(sys.argv[1])
 cmd = sys.argv[2:]
@@ -169,15 +169,22 @@ def _kill_group():
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
+        proc.wait()
         return
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.wait()
+    proc.wait()
 
 def _handle_sig(signum, _frame):
     _kill_group()
@@ -204,21 +211,26 @@ else
     -p "$PROMPT" || AGENT_EXIT=$?
 fi
 
-# Bounded drain: if an accepted /eval is still in flight on eval_server, wait for it to finish
+# Bounded drain: eval_server uses single-threaded HTTPServer, so GET /health acts as a
+# completion barrier behind any accepted POST /eval. Bound curl with remaining drain budget.
 EVAL_DRAIN_SEC="${EVAL_DRAIN_SEC:-960}"
 DRAIN_DEADLINE=$(( $(date +%s) + EVAL_DRAIN_SEC ))
+DRAINED=0
 while kill -0 "$SERVER_PID" 2>/dev/null; do
-  HEALTH_JSON="$(curl -sf "http://127.0.0.1:${EVAL_PORT}/health" 2>/dev/null || true)"
-  IN_FLIGHT="$(python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print("1" if d.get("in_flight") else "0")' "$HEALTH_JSON" 2>/dev/null || echo "0")"
-  if [ "$IN_FLIGHT" != "1" ]; then
+  REMAINING=$(( DRAIN_DEADLINE - $(date +%s) ))
+  if [ "$REMAINING" -le 0 ]; then
     break
   fi
-  if [ "$(date +%s)" -ge "$DRAIN_DEADLINE" ]; then
-    echo "WARNING: In-flight /eval did not finish within ${EVAL_DRAIN_SEC}s drain window; proceeding with interrupted state." >&2
+  HEALTH_JSON="$(curl -sf --max-time "$REMAINING" "http://127.0.0.1:${EVAL_PORT}/health" 2>/dev/null || true)"
+  if [ -n "$HEALTH_JSON" ] && python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if d.get("run_id") == sys.argv[2] and not d.get("in_flight") else 1)' "$HEALTH_JSON" "$RUN_ID" 2>/dev/null; then
+    DRAINED=1
     break
   fi
-  sleep 1
+  sleep 0.5
 done
+if [ "$DRAINED" -ne 1 ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+  echo "WARNING: In-flight /eval did not finish within ${EVAL_DRAIN_SEC}s drain window; proceeding with interrupted state." >&2
+fi
 
 BEST_GEN="$RUN_DIR/best_generator.py"
 BEST_META="$RUN_DIR/best_metadata.json"
