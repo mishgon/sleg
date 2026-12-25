@@ -9,10 +9,20 @@ EVAL_N_SYNTH="${EVAL_N_SYNTH:-50}"
 EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-5}"
 EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-10}"
 EVAL_MAX_WORKERS="${EVAL_MAX_WORKERS:-16}"
-AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
-AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
+AGENT_CLI="${AGENT_CLI:-grok}"
+if [ "$AGENT_CLI" = "codex" ]; then
+  AGENT_MODEL="${AGENT_MODEL:-gpt-6.3-astra}"
+  AGENT_EFFORT="${AGENT_EFFORT:-high}"
+  AGENT_GOAL_MODE="${AGENT_GOAL_MODE:-0}"
+elif [ "$AGENT_CLI" = "grok" ]; then
+  AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
+  AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
+  AGENT_GOAL_MODE="${AGENT_GOAL_MODE:-1}"
+else
+  echo "ERROR: Unsupported AGENT_CLI='$AGENT_CLI' (expected 'grok' or 'codex')" >&2
+  exit 1
+fi
 AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-300}"
-AGENT_GOAL_MODE="${AGENT_GOAL_MODE:-1}"
 
 # 1. Fail fast: resolve and validate LLM config BEFORE touching workspace/ or making paid calls
 LLM_CONFIG_JSON="$(PYTHONPATH="$ROOT/src" python3 -c 'import json; from llm import resolve_llm_config; print(json.dumps(resolve_llm_config()))')"
@@ -26,9 +36,9 @@ RUN_DIR="$ROOT/data/runs/$RUN_ID"
 mkdir -p "$ROOT/data/runs"
 mkdir "$RUN_DIR"
 
-python3 - "$RUN_DIR/run_config.json" "$RUN_ID" "$LLM_CONFIG_JSON" "$EVAL_N_SYNTH" "$EVAL_MAX_EVALS" "$EVAL_MAX_ATTEMPTS" "$AGENT_MAX_TURNS" << 'EOF'
-import json, os, sys
-out, run_id, cfg_json, n_synth, max_evals, max_attempts, max_turns = sys.argv[1:]
+python3 - "$RUN_DIR/run_config.json" "$RUN_ID" "$LLM_CONFIG_JSON" "$EVAL_N_SYNTH" "$EVAL_MAX_EVALS" "$EVAL_MAX_ATTEMPTS" "$AGENT_CLI" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_MAX_TURNS" "$AGENT_GOAL_MODE" << 'EOF'
+import json, sys
+out, run_id, cfg_json, n_synth, max_evals, max_attempts, agent_cli, agent_model, agent_effort, max_turns, goal_mode = sys.argv[1:]
 with open(out, "w", encoding="utf-8") as f:
     json.dump({
         "run_id": run_id,
@@ -38,8 +48,11 @@ with open(out, "w", encoding="utf-8") as f:
         "n_synth": int(n_synth),
         "max_evals": int(max_evals),
         "max_attempts": int(max_attempts),
+        "agent_cli": agent_cli,
+        "agent_model": agent_model,
+        "agent_effort": agent_effort,
         "agent_max_turns": int(max_turns),
-        "agent_goal_mode": os.environ.get("AGENT_GOAL_MODE", "1") == "1",
+        "agent_goal_mode": goal_mode == "1",
     }, f, indent=2)
 EOF
 
@@ -121,22 +134,33 @@ The exact evaluation code is in ./embed.py, ./stats.py, and ./perm_test.py. Give
 - The run ends immediately on your first PASS (p_global >= 0.10).
 - Stay strictly inside the current working directory. Do not modify ./eval.py, ./llm.py, ./embed.py, ./stats.py, ./perm_test.py, ./x_dev.json, or ./dataset_spec.md."
 
-if [ "$AGENT_GOAL_MODE" = "1" ]; then
+if [ "$AGENT_CLI" = "grok" ] && [ "$AGENT_GOAL_MODE" = "1" ]; then
   PROMPT="/goal
 
 ${PROMPT}"
 fi
 
-echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, goal_mode=$AGENT_GOAL_MODE, max_turns=$AGENT_MAX_TURNS) ==="
+echo "=== Launching Phase 1 Agent (cli=$AGENT_CLI, model=$AGENT_MODEL, effort=$AGENT_EFFORT, goal_mode=$AGENT_GOAL_MODE) ==="
 AGENT_EXIT=0
-grok -m "$AGENT_MODEL" \
-  --reasoning-effort "$AGENT_EFFORT" \
-  --always-approve \
-  --no-memory \
-  --disable-web-search \
-  --cwd "$WORKSPACE" \
-  --max-turns "$AGENT_MAX_TURNS" \
-  -p "$PROMPT" || AGENT_EXIT=$?
+if [ "$AGENT_CLI" = "codex" ]; then
+  codex exec \
+    -m "$AGENT_MODEL" \
+    --effort "$AGENT_EFFORT" \
+    --dangerously-bypass-approvals-and-sandbox \
+    --web-search disabled \
+    --no-read-memories \
+    -C "$WORKSPACE" \
+    "$PROMPT" || AGENT_EXIT=$?
+else
+  grok -m "$AGENT_MODEL" \
+    --reasoning-effort "$AGENT_EFFORT" \
+    --always-approve \
+    --no-memory \
+    --disable-web-search \
+    --cwd "$WORKSPACE" \
+    --max-turns "$AGENT_MAX_TURNS" \
+    -p "$PROMPT" || AGENT_EXIT=$?
+fi
 
 BEST_GEN="$RUN_DIR/best_generator.py"
 BEST_META="$RUN_DIR/best_metadata.json"
