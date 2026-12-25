@@ -80,8 +80,9 @@ chmod 444 \
   "$WORKSPACE/stats.py" \
   "$WORKSPACE/perm_test.py"
 
-# 4. Start isolated eval server outside workspace/
-python3 "$ROOT/scripts/eval_server.py" \
+# 4. Start isolated eval server outside workspace/ (in its own session/process group)
+python3 -c 'import os, sys; os.setsid(); os.execv(sys.executable, [sys.executable] + sys.argv[1:])' \
+  "$ROOT/scripts/eval_server.py" \
   --port "$EVAL_PORT" \
   --run-dir "$RUN_DIR" \
   --n-synth "$EVAL_N_SYNTH" \
@@ -91,8 +92,13 @@ python3 "$ROOT/scripts/eval_server.py" \
 SERVER_PID=$!
 
 cleanup() {
-  if kill -0 "$SERVER_PID" 2>/dev/null; then
-    kill "$SERVER_PID" 2>/dev/null || true
+  if kill -0 "$SERVER_PID" 2>/dev/null || kill -0 -- "-$SERVER_PID" 2>/dev/null; then
+    kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill -TERM "$SERVER_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      kill -0 -- "-$SERVER_PID" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL -- "-$SERVER_PID" 2>/dev/null || kill -KILL "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
   fi
 }
@@ -229,7 +235,21 @@ while kill -0 "$SERVER_PID" 2>/dev/null; do
   sleep 0.5
 done
 if [ "$DRAINED" -ne 1 ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-  echo "WARNING: In-flight /eval did not finish within ${EVAL_DRAIN_SEC}s drain window; proceeding with interrupted state." >&2
+  echo "ERROR: In-flight /eval did not finish within ${EVAL_DRAIN_SEC}s drain window; stopping evaluator process group." >&2
+  cleanup
+  python3 - "$RUN_DIR/interrupted.json" "$RUN_ID" "$EVAL_DRAIN_SEC" "$AGENT_EXIT" << 'EOF'
+import json, sys
+from pathlib import Path
+out, run_id, drain_sec, agent_exit = sys.argv[1:]
+Path(out).write_text(json.dumps({
+    "run_id": run_id,
+    "status": "interrupted",
+    "reason": "eval_drain_timeout",
+    "eval_drain_sec": int(drain_sec),
+    "agent_exit": int(agent_exit),
+}, indent=2), encoding="utf-8")
+EOF
+  exit 124
 fi
 
 BEST_GEN="$RUN_DIR/best_generator.py"
