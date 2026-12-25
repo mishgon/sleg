@@ -150,28 +150,49 @@ fi
 echo "=== Launching Phase 1 Agent (cli=$AGENT_CLI, model=$AGENT_MODEL, effort=$AGENT_EFFORT, budget=${AGENT_TIMEOUT_SEC:+timeout=${AGENT_TIMEOUT_SEC}s}${AGENT_MAX_TURNS:+max_turns=${AGENT_MAX_TURNS}}) ==="
 AGENT_EXIT=0
 if [ "$AGENT_CLI" = "codex" ]; then
-  codex exec \
+  python3 - "$AGENT_TIMEOUT_SEC" \
+    codex exec \
     -m "$AGENT_MODEL" \
     --effort "$AGENT_EFFORT" \
     --dangerously-bypass-approvals-and-sandbox \
     --web-search disabled \
     --no-read-memories \
     -C "$WORKSPACE" \
-    "$PROMPT" &
-  AGENT_PID=$!
-  (
-    sleep "$AGENT_TIMEOUT_SEC"
-    if kill -0 "$AGENT_PID" 2>/dev/null; then
-      echo "=== Codex wall-clock budget (${AGENT_TIMEOUT_SEC}s) reached; stopping agent ===" >&2
-      kill -TERM "$AGENT_PID" 2>/dev/null || true
-      sleep 5
-      kill -KILL "$AGENT_PID" 2>/dev/null || true
-    fi
-  ) &
-  WATCHDOG_PID=$!
-  wait "$AGENT_PID" || AGENT_EXIT=$?
-  kill "$WATCHDOG_PID" 2>/dev/null || true
-  wait "$WATCHDOG_PID" 2>/dev/null || true
+    "$PROMPT" << 'EOF' || AGENT_EXIT=$?
+import os, signal, subprocess, sys
+
+timeout_sec = float(sys.argv[1])
+cmd = sys.argv[2:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+
+def _kill_group():
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+def _handle_sig(signum, _frame):
+    _kill_group()
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, _handle_sig)
+signal.signal(signal.SIGINT, _handle_sig)
+
+try:
+    sys.exit(proc.wait(timeout=timeout_sec))
+except subprocess.TimeoutExpired:
+    print(f"=== Codex wall-clock budget ({int(timeout_sec)}s) reached; stopping process group ===", file=sys.stderr, flush=True)
+    _kill_group()
+    sys.exit(124)
+EOF
 else
   grok -m "$AGENT_MODEL" \
     --reasoning-effort "$AGENT_EFFORT" \
@@ -182,6 +203,22 @@ else
     --max-turns "$AGENT_MAX_TURNS" \
     -p "$PROMPT" || AGENT_EXIT=$?
 fi
+
+# Bounded drain: if an accepted /eval is still in flight on eval_server, wait for it to finish
+EVAL_DRAIN_SEC="${EVAL_DRAIN_SEC:-960}"
+DRAIN_DEADLINE=$(( $(date +%s) + EVAL_DRAIN_SEC ))
+while kill -0 "$SERVER_PID" 2>/dev/null; do
+  HEALTH_JSON="$(curl -sf "http://127.0.0.1:${EVAL_PORT}/health" 2>/dev/null || true)"
+  IN_FLIGHT="$(python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print("1" if d.get("in_flight") else "0")' "$HEALTH_JSON" 2>/dev/null || echo "0")"
+  if [ "$IN_FLIGHT" != "1" ]; then
+    break
+  fi
+  if [ "$(date +%s)" -ge "$DRAIN_DEADLINE" ]; then
+    echo "WARNING: In-flight /eval did not finish within ${EVAL_DRAIN_SEC}s drain window; proceeding with interrupted state." >&2
+    break
+  fi
+  sleep 1
+done
 
 BEST_GEN="$RUN_DIR/best_generator.py"
 BEST_META="$RUN_DIR/best_metadata.json"

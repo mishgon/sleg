@@ -242,6 +242,7 @@ class EvalState:
         self.lock = threading.Lock()
         self.attempt_id = 0
         self.eval_count = 0
+        self.in_flight = False
         self.passed = False
         self.passed_eval_index = None
         self.best_p_global = -1.0
@@ -281,6 +282,7 @@ class EvalState:
             gen_code = None
             code_sha256 = None
             batch_path = self.run_dir / "batches" / f"search_attempt{attempt}_seed{base_seed}.json"
+            self.in_flight = True
 
             try:
                 self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -330,6 +332,8 @@ class EvalState:
                     "eval_count": self.eval_count,
                     "max_evals": self.max_evals,
                 }
+            finally:
+                self.in_flight = False
 
             self.eval_count = next_eval_idx
             report["run_id"] = self.run_id
@@ -419,6 +423,7 @@ def make_handler(state: EvalState):
                     {
                         "status": "ok",
                         "run_id": state.run_id,
+                        "in_flight": state.in_flight,
                         "eval_count": state.eval_count,
                         "max_evals": state.max_evals,
                     },

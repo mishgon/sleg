@@ -77,10 +77,12 @@ python3 scripts/audit_suite.py --eval-g0
 Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `workspace/generator.py` to immutable `scripts/g0_baseline.py`, and launches the Researcher inside `workspace/` (defaults: `5` public leaderboard submissions, `10` total attempts, `n_synth=50`, stops immediately on first `p_global >= 0.10` on `X_test_public`). On PASS, runs **one** final confirmation evaluation against locked `X_test_private` (`data/runs/<run_id>/private_test_report.json`) and generates 25 fresh tasks into `data/runs/<run_id>/final_synth_critic.json` for manual inspection. If budget is exhausted without PASS, saves the best candidate and history without running private test confirmation or generating the final 25-task sample:
 
 ```bash
-# Default (recommended) — OpenAI Codex (GPT-6.3 Astra, effort=high; set AGENT_EFFORT=xhigh or persistent if needed)
+# Default (recommended) — OpenAI Codex (GPT-6.3 Astra, effort=high, wall-clock budget AGENT_TIMEOUT_SEC=7200)
 ./scripts/run_agent.sh
+# Override effort or wall-clock timeout:
+# AGENT_EFFORT=xhigh AGENT_TIMEOUT_SEC=3600 ./scripts/run_agent.sh
 
-# Alternative — Grok CLI (Grok 4.7 xhigh, goal mode enabled by default via AGENT_GOAL_MODE=1)
+# Alternative — Grok CLI (Grok 4.7 xhigh, goal mode enabled by default, turn budget AGENT_MAX_TURNS=300 [Grok-only])
 AGENT_CLI=grok ./scripts/run_agent.sh
 # To disable Grok goal mode:
 # AGENT_CLI=grok AGENT_GOAL_MODE=0 ./scripts/run_agent.sh
