@@ -10,10 +10,10 @@ Minimal, isolated-evaluator framework for autonomously designing a synthetic age
   3. `length_distribution`: $f(x) = \text{wordcount}(x) \in \mathbb{R}^1$ (1D Energy Distance).
 - **Isolated Evaluator (`scripts/eval_server.py` + `workspace/eval.py`):**
   - `data/x_test_public.json` and `data/x_test_private.json` live outside `workspace/` (process/contract isolation for trusted-agent experiments; not an OS container sandbox).
-  - `eval_server.py` stages the exact submitted `generator.py` source in a fresh temporary directory containing ONLY `{generator.py, llm.py, query-only x_dev.json}` (with `EMBED_*` and `PYTHONPATH` stripped), enforces the public leaderboard submission budget (`max_evals = 3`, `max_attempts = 6`), logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py`.
+  - `eval_server.py` stages the exact submitted `generator.py` source in a fresh temporary directory containing ONLY `{generator.py, llm.py, query-only x_dev.json}` (with `EMBED_*` and `PYTHONPATH` stripped), enforces the public leaderboard submission budget (`max_evals = 5`, `max_attempts = 10`), logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py`.
 - **Domain-Stratified Kaggle Split (`50 / 25 / 25`):**
   - `Dev` (`workspace/x_dev.json`, 50 query-only tasks: `id`, `domain`, `problem` — grading rubrics excluded): Full visible dataset for designing `generator.py` and running local validation (e.g., held-out train/val splits or k-fold CV).
-  - `Public Test` (`data/x_test_public.json`, 25 tasks): Hidden public leaderboard behind `eval.py` (3 submissions, stops on first PASS).
+  - `Public Test` (`data/x_test_public.json`, 25 tasks): Hidden public leaderboard behind `eval.py` (5 submissions, stops on first PASS).
   - `Private Test` (`data/x_test_private.json`, 25 tasks): Locked holdout evaluated **once** automatically on PASS to confirm no leaderboard overfitting.
 - **White-Box Metrics / Black-Box Test Splits (`workspace/`):** Contains `dataset_spec.md`, `x_dev.json`, `eval.py`, `llm.py`, and the exact metric implementation (`embed.py`, `stats.py`, `perm_test.py`, all synced from `src/` and `chmod 444`), plus the editable `generator.py` (`generate_one(seed: int) -> str`). The Researcher may use `embed.py`/`stats.py`/`perm_test.py` freely for local validation on `x_dev.json`; at evaluation time they are absent from the staged directory.
 
@@ -34,23 +34,22 @@ CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-Embedding-8B \
 ```
 *(Alternatively, omit `EMBED_BASE_URL` and install `sentence-transformers` to load `Qwen/Qwen3-Embedding-8B` in-process.)*
 
-### 3. Choose the generator LLM backend
-**Option A — OpenRouter (lets the agent try or mix an allowlisted pool of models):**
+### 3. Configure the generator LLM backend (OpenRouter is the default)
+**Default — OpenRouter (5-lab fast/cheap pool, real `temperature` support):**
+Only `OPENROUTER_API_KEY` and `EMBED_BASE_URL` are required. By default, `src/llm.py` uses `LLM_BACKEND=openai`, `LLM_BASE_URL=https://openrouter.ai/api/v1`, default model `deepseek/deepseek-v4.1-flash-1214`, and the 5-model allowlist:
+`deepseek/deepseek-v4.1-flash-1214`, `z-ai/glm-5.3-flash`, `meta/muse-ember-1.1`, `qwen/qwen4-35b-a3b`, `mistralai/mistral-5-flash`.
 ```bash
 export EMBED_BASE_URL="http://127.0.0.1:8001/v1"
 export EMBED_MODEL="Qwen/Qwen3-Embedding-8B"
-export LLM_BACKEND="openai"
-export LLM_BASE_URL="https://openrouter.ai/api/v1"
-export LLM_API_KEY="$OPENROUTER_API_KEY"
-export LLM_MODEL="x-ai/grok-4.7"   # default model if generator.py omits model=...
-# Recommended 5-lab pool (verify exact OpenRouter slugs via GET /api/v1/models):
-export LLM_ALLOWED_MODELS="anthropic/claude-sonnet-5.5,google/gemini-helium,openai/gpt-6.1-terra,x-ai/grok-4.7,z-ai/glm-5.3-flash"
-export EVAL_MAX_WORKERS=8
+export OPENROUTER_API_KEY="<your-openrouter-key>"
+export EVAL_MAX_WORKERS=10
+# Optional: override the default model or pool
+# export LLM_MODEL="deepseek/deepseek-v4.1-flash-1214"
+# export LLM_ALLOWED_MODELS="deepseek/deepseek-v4.1-flash-1214,z-ai/glm-5.3-flash,meta/muse-ember-1.1,qwen/qwen4-35b-a3b,mistralai/mistral-5-flash"
 ```
 
-**Option B — Local open-weight model on H200s via vLLM (fastest, zero rate limits):**
+**Alternative — Local open-weight model on H200s via vLLM (zero rate limits):**
 ```bash
-# Example: serve Qwen4-35B or DeepSeek-V4 / GLM-5.3 on H200s
 CUDA_VISIBLE_DEVICES=1 vllm serve <hf-model-id> --port 8000
 
 export EMBED_BASE_URL="http://127.0.0.1:8001/v1"
@@ -61,15 +60,7 @@ export LLM_MODEL="<hf-model-id>"
 export EVAL_MAX_WORKERS=16
 ```
 
-**Option C — Grok 4.7 (`low` reasoning) via `grok` CLI:**
-```bash
-export EMBED_BASE_URL="http://127.0.0.1:8001/v1"
-export EMBED_MODEL="Qwen/Qwen3-Embedding-8B"
-export LLM_BACKEND="grok"
-export GROK_MODEL="grok-4.7"
-export GROK_REASONING_EFFORT="low"
-export EVAL_MAX_WORKERS=6
-```
+*(Note: `LLM_BACKEND=grok` is still supported for debugging, but `grok` CLI silently ignores `temperature` and is much slower — use OpenRouter or vLLM for experiments.)*
 
 ### 4. Prepare data (already included for DRACO, re-runnable anytime)
 ```bash
@@ -82,10 +73,12 @@ Verifies (1) Null calibration on real vs. real splits, (2) Per-test sensitivity 
 python3 scripts/audit_suite.py --eval-g0
 ```
 
-### 6. Run the Phase 1 Researcher Agent (Grok 4.7 `xhigh`)
-Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `workspace/generator.py` to immutable `scripts/g0_baseline.py`, runs Grok 4.7 (`--reasoning-effort xhigh`, `max_turns=300`) inside `workspace/` (defaults: `3` public leaderboard submissions, `6` total attempts, `n_synth=50`, stops immediately on first `p_global >= 0.10` on `X_test_public`). On PASS, runs **one** final confirmation evaluation against locked `X_test_private` (`data/runs/<run_id>/private_test_report.json`) and generates 25 fresh tasks into `data/runs/<run_id>/final_synth_critic.json` for manual inspection. If budget is exhausted without PASS, saves the best candidate and history without running private test confirmation or generating the final 25-task sample:
+### 6. Run the Phase 1 Researcher Agent (Grok 4.7 `xhigh`, Goal Mode by default)
+Starts `eval_server.py` in a fresh `data/runs/<run_id>/` directory, resets `workspace/generator.py` to immutable `scripts/g0_baseline.py`, and launches Grok 4.7 (`--reasoning-effort xhigh`, `max_turns=300`) inside `workspace/` in **goal mode** (`AGENT_GOAL_MODE=1` prefixes the prompt with `/goal`; set `AGENT_GOAL_MODE=0` to run in standard mode). Defaults: `5` public leaderboard submissions, `10` total attempts, `n_synth=50`, stops immediately on first `p_global >= 0.10` on `X_test_public`. On PASS, runs **one** final confirmation evaluation against locked `X_test_private` (`data/runs/<run_id>/private_test_report.json`) and generates 25 fresh tasks into `data/runs/<run_id>/final_synth_critic.json` for manual inspection. If budget is exhausted without PASS, saves the best candidate and history without running private test confirmation or generating the final 25-task sample:
 ```bash
 ./scripts/run_agent.sh
+# To disable goal mode:
+# AGENT_GOAL_MODE=0 ./scripts/run_agent.sh
 ```
 
 ### Outputs (per run in `data/runs/<run_id>/`)

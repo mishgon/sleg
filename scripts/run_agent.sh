@@ -6,18 +6,19 @@ WORKSPACE="$ROOT/workspace"
 
 EVAL_PORT="${EVAL_SERVER_PORT:-8765}"
 EVAL_N_SYNTH="${EVAL_N_SYNTH:-50}"
-EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-3}"
-EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-6}"
+EVAL_MAX_EVALS="${EVAL_MAX_EVALS:-5}"
+EVAL_MAX_ATTEMPTS="${EVAL_MAX_ATTEMPTS:-10}"
 EVAL_MAX_WORKERS="${EVAL_MAX_WORKERS:-16}"
 AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
 AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
 AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-300}"
+AGENT_GOAL_MODE="${AGENT_GOAL_MODE:-1}"
 
 # 1. Fail fast: resolve and validate LLM config BEFORE touching workspace/ or making paid calls
 LLM_CONFIG_JSON="$(PYTHONPATH="$ROOT/src" python3 -c 'import json; from llm import resolve_llm_config; print(json.dumps(resolve_llm_config()))')"
-LLM_BACKEND_RES="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["backend"])' "$LLM_CONFIG_JSON")"
-LLM_DEFAULT_RES="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["default_model"])' "$LLM_CONFIG_JSON")"
-LLM_POOL_RES="$(python3 -c 'import json, sys; print(", ".join(json.loads(sys.argv[1])["allowed_models"]))' "$LLM_CONFIG_JSON")"
+LLM_BACKEND_RES="$(python3 -c 'import json, os, sys; print(json.loads(sys.argv[1])["backend"])' "$LLM_CONFIG_JSON")"
+LLM_DEFAULT_RES="$(python3 -c 'import json, os, sys; print(json.loads(sys.argv[1])["default_model"])' "$LLM_CONFIG_JSON")"
+LLM_POOL_RES="$(python3 -c 'import json, os, sys; print(", ".join(json.loads(sys.argv[1])["allowed_models"]))' "$LLM_CONFIG_JSON")"
 
 # 2. Create fresh per-run directory (fail fast on duplicate RUN_ID)
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
@@ -26,7 +27,7 @@ mkdir -p "$ROOT/data/runs"
 mkdir "$RUN_DIR"
 
 python3 - "$RUN_DIR/run_config.json" "$RUN_ID" "$LLM_CONFIG_JSON" "$EVAL_N_SYNTH" "$EVAL_MAX_EVALS" "$EVAL_MAX_ATTEMPTS" "$AGENT_MAX_TURNS" << 'EOF'
-import json, sys
+import json, os, sys
 out, run_id, cfg_json, n_synth, max_evals, max_attempts, max_turns = sys.argv[1:]
 with open(out, "w", encoding="utf-8") as f:
     json.dump({
@@ -38,6 +39,7 @@ with open(out, "w", encoding="utf-8") as f:
         "max_evals": int(max_evals),
         "max_attempts": int(max_attempts),
         "agent_max_turns": int(max_turns),
+        "agent_goal_mode": os.environ.get("AGENT_GOAL_MODE", "1") == "1",
     }, f, indent=2)
 EOF
 
@@ -83,7 +85,7 @@ for _ in $(seq 1 30); do
     exit 1
   fi
   HEALTH_JSON="$(curl -sf "http://127.0.0.1:${EVAL_PORT}/health" 2>/dev/null || true)"
-  if [ -n "$HEALTH_JSON" ] && python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if d.get("run_id") == sys.argv[2] else 1)' "$HEALTH_JSON" "$RUN_ID" 2>/dev/null; then
+  if [ -n "$HEALTH_JSON" ] && python3 -c 'import json, os, sys; d = json.loads(sys.argv[1]); sys.exit(0 if d.get("run_id") == sys.argv[2] else 1)' "$HEALTH_JSON" "$RUN_ID" 2>/dev/null; then
     READY=1
     break
   fi
@@ -119,7 +121,13 @@ The exact evaluation code is in ./embed.py, ./stats.py, and ./perm_test.py. Give
 - The run ends immediately on your first PASS (p_global >= 0.10).
 - Stay strictly inside the current working directory. Do not modify ./eval.py, ./llm.py, ./embed.py, ./stats.py, ./perm_test.py, ./x_dev.json, or ./dataset_spec.md."
 
-echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, max_turns=$AGENT_MAX_TURNS) ==="
+if [ "$AGENT_GOAL_MODE" = "1" ]; then
+  PROMPT="/goal
+
+${PROMPT}"
+fi
+
+echo "=== Launching Phase 1 Agent ($AGENT_MODEL, effort=$AGENT_EFFORT, goal_mode=$AGENT_GOAL_MODE, max_turns=$AGENT_MAX_TURNS) ==="
 AGENT_EXIT=0
 grok -m "$AGENT_MODEL" \
   --reasoning-effort "$AGENT_EFFORT" \
@@ -136,7 +144,7 @@ LOG_FILE="$RUN_DIR/eval_log.jsonl"
 
 # Count actual attempts and completed evals from eval_log.jsonl
 COUNTS="$(python3 - "$LOG_FILE" << 'EOF'
-import json, sys
+import json, os, sys
 from pathlib import Path
 p = Path(sys.argv[1])
 attempts = evals = 0
@@ -162,7 +170,7 @@ if [ "$COMPLETED_EVALS" -eq 0 ] || [ ! -f "$BEST_META" ] || [ ! -f "$BEST_GEN" ]
   exit 1
 fi
 
-PASSED="$(python3 -c 'import json, sys; print("1" if json.load(open(sys.argv[1]))["passed_global"] else "0")' "$BEST_META")"
+PASSED="$(python3 -c 'import json, os, sys; print("1" if json.load(open(sys.argv[1]))["passed_global"] else "0")' "$BEST_META")"
 
 echo ""
 cat "$BEST_META"
@@ -184,7 +192,7 @@ if [ "$PASSED" = "1" ]; then
     > "$PRIVATE_TMP" 2> "$RUN_DIR/private_test_error.log" || PRIVATE_EXIT=$?
   PRIVATE_STATUS=""
   if [ "$PRIVATE_EXIT" -eq 0 ] && [ -s "$PRIVATE_TMP" ]; then
-    PRIVATE_STATUS="$(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); p = float(r["p_global"]); print(("PASS" if bool(r["passed_global"]) else "FAIL") + f" (p_global={p:.4f})")' "$PRIVATE_TMP" 2>/dev/null || true)"
+    PRIVATE_STATUS="$(python3 -c 'import json, os, sys; r = json.load(open(sys.argv[1])); p = float(r["p_global"]); print(("PASS" if bool(r["passed_global"]) else "FAIL") + f" (p_global={p:.4f})")' "$PRIVATE_TMP" 2>/dev/null || true)"
   fi
   if [ "$PRIVATE_EXIT" -eq 0 ] && [ -n "$PRIVATE_STATUS" ]; then
     mv "$PRIVATE_TMP" "$RUN_DIR/private_test_report.json"
@@ -196,7 +204,7 @@ if [ "$PASSED" = "1" ]; then
       PRIVATE_EXIT=1
     fi
     python3 - "$RUN_DIR/private_test_report.json" "$PRIVATE_EXIT" "$RUN_DIR/private_test_error.log" "$PRIVATE_TMP" << 'EOF'
-import json, sys
+import json, os, sys
 from pathlib import Path
 out, code, err_path, tmp_path = sys.argv[1:]
 err = Path(err_path).read_text(encoding="utf-8", errors="replace").strip() if Path(err_path).exists() else ""

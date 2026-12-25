@@ -428,6 +428,18 @@ def make_handler(state: EvalState):
 
         def do_POST(self):
             if self.path == "/eval":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length) if length > 0 else b""
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    body = {}
+                if not isinstance(body, dict) or body.get("submit") is not True:
+                    self._send(
+                        400,
+                        {"error": 'Missing {"submit": true} payload; use `python3 eval.py` to submit (use GET /health to check server status).'},
+                    )
+                    return
                 code, payload = state.handle_eval()
                 self._send(code, payload)
             else:
@@ -448,8 +460,8 @@ def main():
     parser.add_argument("--n-synth", type=int, default=int(os.environ.get("EVAL_N_SYNTH", "50")))
     parser.add_argument("--n-perms", type=int, default=1000)
     parser.add_argument("--max-workers", type=int, default=int(os.environ.get("EVAL_MAX_WORKERS", "16")))
-    parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "3")))
-    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("EVAL_MAX_ATTEMPTS", "6")))
+    parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "5")))
+    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("EVAL_MAX_ATTEMPTS", "10")))
     parser.add_argument("--alpha", type=float, default=0.10)
     parser.add_argument(
         "--eval-split",
