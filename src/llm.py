@@ -1,11 +1,11 @@
-"""Unified single-turn LLM client supporting local vLLM/OpenAI servers and the `grok` CLI.
+"""Unified single-turn LLM client supporting OpenRouter / vLLM / OpenAI-compatible servers and the `grok` CLI.
 
 Configuration via environment variables:
-  LLM_BACKEND          : "openai" (default if LLM_BASE_URL is set) or "grok" (default otherwise)
-  LLM_BASE_URL         : OpenAI-compatible base URL, e.g. http://127.0.0.1:8000/v1 (for vLLM/SGLang)
-  LLM_MODEL            : Model ID for OpenAI backend (e.g. Qwen/Qwen3-235B-A22B-Instruct-2507)
-  LLM_API_KEY          : API key for OpenAI backend (default: "EMPTY" for local vLLM)
-  LLM_ALLOWED_MODELS   : Optional comma-separated allowlist of model IDs
+  LLM_BACKEND          : "openai" (default — OpenRouter) or "grok"
+  LLM_BASE_URL         : OpenAI-compatible base URL (default: https://openrouter.ai/api/v1)
+  LLM_MODEL            : Default model ID for OpenAI backend (default: deepseek/deepseek-v4.1-flash-1214)
+  LLM_API_KEY          : API key for OpenAI backend (falls back to OPENROUTER_API_KEY, then "EMPTY" for local vLLM)
+  LLM_ALLOWED_MODELS   : Comma-separated allowlist of model IDs (defaults to the 5-model OpenRouter pool)
   GROK_MODEL           : Model ID for grok CLI backend (default: "grok-4.7")
   GROK_REASONING_EFFORT: Reasoning effort for grok CLI (default: "low")
 """
@@ -23,28 +23,41 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+DEFAULT_OPENROUTER_ALLOWED_MODELS = [
+    "deepseek/deepseek-v4.1-flash-1214",
+    "z-ai/glm-5.3-flash",
+    "meta/muse-ember-1.1",
+    "qwen/qwen4-35b-a3b",
+    "mistralai/mistral-5-flash",
+]
+
+
 def resolve_llm_config() -> dict:
     """Single source of truth for LLM backend, default model, and allowed model pool.
 
     Rules:
-      - backend: LLM_BACKEND if set, else "openai" if LLM_BASE_URL is set, else "grok".
-      - default_model: LLM_MODEL (required for openai), or GROK_MODEL (default "grok-4.7").
+      - backend: LLM_BACKEND if set, else "openai" (OpenRouter default).
+      - base_url (openai): LLM_BASE_URL if set, else OpenRouter.
+      - default_model: LLM_MODEL (default deepseek/deepseek-v4.1-flash-1214 on OpenRouter),
+        or GROK_MODEL (default "grok-4.7").
       - allowed_models: if LLM_ALLOWED_MODELS is set, parsed/deduplicated (must be non-empty
-        and must contain default_model). If unset, defaults to [default_model] so the model
-        pool is explicitly bounded.
+        and must contain default_model). Otherwise defaults to DEFAULT_OPENROUTER_ALLOWED_MODELS
+        when using OpenRouter with one of those models, or [default_model].
     """
-    backend = os.environ.get("LLM_BACKEND")
-    if not backend:
-        backend = "openai" if os.environ.get("LLM_BASE_URL") else "grok"
+    backend = os.environ.get("LLM_BACKEND") or "openai"
     if backend not in ("openai", "grok"):
         raise ValueError(f"Unknown LLM_BACKEND: {backend!r} (expected 'openai' or 'grok')")
 
+    base_url = ""
     if backend == "openai":
-        if not os.environ.get("LLM_BASE_URL", "").strip():
-            raise ValueError("LLM_BASE_URL must be set when LLM_BACKEND='openai'")
-        default_model = os.environ.get("LLM_MODEL", "").strip()
+        base_url = os.environ.get("LLM_BASE_URL", DEFAULT_OPENROUTER_BASE_URL).strip().rstrip("/")
+        if not base_url:
+            raise ValueError("LLM_BASE_URL cannot be empty when LLM_BACKEND='openai'")
+        default_model = os.environ.get("LLM_MODEL", DEFAULT_OPENROUTER_MODEL).strip()
         if not default_model:
-            raise ValueError("LLM_MODEL must be explicitly set when LLM_BACKEND='openai'")
+            raise ValueError("LLM_MODEL cannot be empty when LLM_BACKEND='openai'")
     else:
         default_model = os.environ.get("GROK_MODEL", "grok-4.7").strip()
         if not default_model:
@@ -59,6 +72,8 @@ def resolve_llm_config() -> dict:
             raise ValueError(
                 f"Default model {default_model!r} is not in LLM_ALLOWED_MODELS: {allowed}"
             )
+    elif backend == "openai" and base_url == DEFAULT_OPENROUTER_BASE_URL and default_model in DEFAULT_OPENROUTER_ALLOWED_MODELS:
+        allowed = list(DEFAULT_OPENROUTER_ALLOWED_MODELS)
     else:
         allowed = [default_model]
 
@@ -67,6 +82,17 @@ def resolve_llm_config() -> dict:
         "default_model": default_model,
         "allowed_models": allowed,
     }
+
+
+def validate_llm_credentials() -> None:
+    """Fail-fast preflight check for required provider credentials (without exposing secrets)."""
+    cfg = resolve_llm_config()
+    if cfg["backend"] == "openai":
+        base_url = os.environ.get("LLM_BASE_URL", DEFAULT_OPENROUTER_BASE_URL).strip().rstrip("/")
+        if base_url == DEFAULT_OPENROUTER_BASE_URL:
+            api_key = (os.environ.get("LLM_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or "").strip()
+            if not api_key or api_key == "EMPTY":
+                raise RuntimeError("Set OPENROUTER_API_KEY (or LLM_API_KEY) when using OpenRouter")
 
 
 def list_models() -> List[str]:
@@ -106,9 +132,14 @@ def _call_openai_compat(
     timeout: int = 120,
     max_retries: int = 5,
 ) -> str:
-    base_url = os.environ["LLM_BASE_URL"].rstrip("/")
-    model = model or os.environ.get("LLM_MODEL", "default")
-    api_key = os.environ.get("LLM_API_KEY", "EMPTY")
+    base_url = os.environ.get("LLM_BASE_URL", DEFAULT_OPENROUTER_BASE_URL).strip().rstrip("/")
+    model = model or os.environ.get("LLM_MODEL", DEFAULT_OPENROUTER_MODEL).strip()
+    if base_url == DEFAULT_OPENROUTER_BASE_URL:
+        api_key = (os.environ.get("LLM_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or "").strip()
+        if not api_key or api_key == "EMPTY":
+            raise RuntimeError("Set OPENROUTER_API_KEY (or LLM_API_KEY) when using OpenRouter")
+    else:
+        api_key = (os.environ.get("LLM_API_KEY") or "EMPTY").strip() or "EMPTY"
 
     messages = []
     if system_prompt:

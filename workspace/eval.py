@@ -11,7 +11,12 @@ import urllib.request
 def main():
     port = os.environ.get("EVAL_SERVER_PORT", "8765")
     url = f"http://127.0.0.1:{port}/eval"
-    req = urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        url,
+        data=b'{"submit": true}',
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
 
     try:
         with urllib.request.urlopen(req, timeout=960) as resp:
