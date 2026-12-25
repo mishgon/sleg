@@ -234,22 +234,30 @@ while kill -0 "$SERVER_PID" 2>/dev/null; do
   fi
   sleep 0.5
 done
-if [ "$DRAINED" -ne 1 ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-  echo "ERROR: In-flight /eval did not finish within ${EVAL_DRAIN_SEC}s drain window; stopping evaluator process group." >&2
+if [ "$DRAINED" -ne 1 ]; then
+  if kill -0 "$SERVER_PID" 2>/dev/null; then
+    INTERRUPT_REASON="eval_drain_timeout"
+    INTERRUPT_EXIT=124
+    echo "ERROR: In-flight /eval did not finish within ${EVAL_DRAIN_SEC}s drain window; stopping evaluator process group." >&2
+  else
+    INTERRUPT_REASON="evaluator_exited"
+    INTERRUPT_EXIT=1
+    echo "ERROR: eval_server exited before confirming drain; treating run as interrupted." >&2
+  fi
   cleanup
-  python3 - "$RUN_DIR/interrupted.json" "$RUN_ID" "$EVAL_DRAIN_SEC" "$AGENT_EXIT" << 'EOF'
+  python3 - "$RUN_DIR/interrupted.json" "$RUN_ID" "$INTERRUPT_REASON" "$EVAL_DRAIN_SEC" "$AGENT_EXIT" << 'EOF'
 import json, sys
 from pathlib import Path
-out, run_id, drain_sec, agent_exit = sys.argv[1:]
+out, run_id, reason, drain_sec, agent_exit = sys.argv[1:]
 Path(out).write_text(json.dumps({
     "run_id": run_id,
     "status": "interrupted",
-    "reason": "eval_drain_timeout",
+    "reason": reason,
     "eval_drain_sec": int(drain_sec),
     "agent_exit": int(agent_exit),
 }, indent=2), encoding="utf-8")
 EOF
-  exit 124
+  exit "$INTERRUPT_EXIT"
 fi
 
 BEST_GEN="$RUN_DIR/best_generator.py"
