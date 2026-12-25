@@ -4,10 +4,13 @@ Minimal, isolated-evaluator framework for autonomously designing a synthetic age
 
 ## Architecture
 
-- **Foundation Suite $\mathcal{F}_0$ (`src/stats.py`, `src/perm_test.py`):** 3 complementary **Energy Distance** tests on feature maps $f: X \to \mathbb{R}^d$, aggregated via **Westfall-Young rank-based min-p (`p_global`)** ($B = 1000$):
-  1. `semantic_distribution`: $f(x) = \text{Embed}(x) \in \mathbb{R}^D$ (`Qwen/Qwen3-Embedding-8B`, L2-normalized).
-  2. `memorization`: $f(x) = \max_{t \in X_{\text{dev}}} \cos(\text{Embed}(x), \text{Embed}(t)) \in \mathbb{R}^1$ (1D Energy Distance against the full visible dev set).
-  3. `length_distribution`: $f(x) = \text{wordcount}(x) \in \mathbb{R}^1$ (1D Energy Distance).
+- **Foundation Suite $\mathcal{F}_0$ (`src/stats.py`, `src/perm_test.py`):** 6 complementary permutation tests (all computed from texts + `Qwen/Qwen3-Embedding-8B` embeddings, zero extra LLM calls), aggregated via **Westfall-Young rank-based min-p (`p_global`)** ($B = 1000$):
+  1. `semantic_distribution`: Energy Distance on $f(x) = \text{Embed}(x) \in \mathbb{R}^D$ (L2-normalized).
+  2. `memorization`: 1D Energy Distance on $f(x) = \max_{t \in X_{\text{dev}}} \cos(\text{Embed}(x), \text{Embed}(t))$.
+  3. `length_distribution`: 1D Energy Distance on $f(x) = \text{wordcount}(x)$.
+  4. `tail_coverage`: Mean embedding distance of the worst-covered 20% real tasks to their nearest synthetic task (catches missing rare modes).
+  5. `local_diversity`: 1D Wasserstein-1 distance between intra-group nearest-neighbor embedding distances (catches template clusters & near-duplicates).
+  6. `lexical_copying`: 1D Energy Distance on max 5-gram Jaccard overlap with $X_{\text{dev}}$ (catches verbatim phrase reuse).
 - **Isolated Evaluator (`scripts/eval_server.py` + `workspace/eval.py`):**
   - `data/x_test_public.json` and `data/x_test_private.json` live outside `workspace/` (process/contract isolation for trusted-agent experiments; not an OS container sandbox).
   - `eval_server.py` stages the exact submitted `generator.py` source in a fresh temporary directory containing ONLY `{generator.py, llm.py, query-only x_dev.json}` (with `EMBED_*` and `PYTHONPATH` stripped), enforces the public leaderboard submission budget (`max_evals = 5`, `max_attempts = 10`), logs every attempt + `generator.py` snapshot to `data/runs/<run_id>/eval_log.jsonl`, and tracks the best generator in `data/runs/<run_id>/best_generator.py`.

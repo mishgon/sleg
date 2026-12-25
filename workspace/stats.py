@@ -1,10 +1,12 @@
-"""Foundation test suite F_0 (3 complementary Energy Distance tests) + Critic helper.
+"""Foundation test suite F_0 (6 complementary permutation tests) + Critic helper.
 
-Every test in F_0 (and every future Critic) is a feature map f: X -> R^d (d >= 1)
-paired with the unbiased U-statistic Energy Distance ED(f_# P, f_# Q):
-  1. semantic_distribution : f(x) = L2-normalized embedding(x) in R^D
-  2. memorization          : f(x) = max_{t in X_ref} cos(embed(x), embed(t)) in R^1
-  3. length_distribution   : f(x) = word_count(x) in R^1
+Foundation Suite F_0 (all computed from texts + L2-normalized embeddings, zero extra LLM calls):
+  1. semantic_distribution : ED on L2-normalized embedding(x) in R^D
+  2. memorization          : ED on max_{t in X_ref} cos(embed(x), embed(t)) in R^1
+  3. length_distribution   : ED on word_count(x) in R^1
+  4. tail_coverage         : mean distance of the worst-covered 20% real tasks to nearest synth task
+  5. local_diversity       : 1D Wasserstein-1 distance between intra-group nearest-neighbor distances
+  6. lexical_copying       : ED on max_{t in X_ref} Jaccard(5-grams(x), 5-grams(t)) in R^1
 """
 
 from typing import Callable, List, Optional, Sequence, Union
@@ -48,39 +50,87 @@ def energy_distance_from_matrix(dist: np.ndarray, idx_a: np.ndarray, idx_b: np.n
     return float(2.0 * cross - within_a - within_b)
 
 
+def wasserstein_1d(u: np.ndarray, v: np.ndarray) -> float:
+    """Exact 1D Wasserstein-1 distance between two empirical distributions (arbitrary sizes)."""
+    u_sorted = np.sort(np.asarray(u, dtype=np.float64))
+    v_sorted = np.sort(np.asarray(v, dtype=np.float64))
+    if u_sorted.size == 0 or v_sorted.size == 0:
+        raise ValueError("wasserstein_1d requires non-empty arrays")
+    all_vals = np.concatenate((u_sorted, v_sorted))
+    all_vals.sort(kind="mergesort")
+    deltas = np.diff(all_vals)
+    if deltas.size == 0:
+        return 0.0
+    cdf_u = np.searchsorted(u_sorted, all_vals[:-1], side="right") / float(u_sorted.size)
+    cdf_v = np.searchsorted(v_sorted, all_vals[:-1], side="right") / float(v_sorted.size)
+    return float(np.sum(np.abs(cdf_u - cdf_v) * deltas))
+
+
+def tail_coverage_from_matrix(dist: np.ndarray, idx_a: np.ndarray, idx_b: np.ndarray) -> float:
+    """Mean distance of the worst-covered ceil(0.2 * |B|) real tasks (idx_b) to nearest synth task (idx_a)."""
+    if idx_a.shape[0] < 1 or idx_b.shape[0] < 1:
+        raise ValueError("tail_coverage requires non-empty groups")
+    nearest = dist[np.ix_(idx_b, idx_a)].min(axis=1)
+    h = (idx_b.shape[0] + 4) // 5
+    return float(np.sort(nearest)[-h:].mean())
+
+
+def local_diversity_from_matrix(dist: np.ndarray, idx_a: np.ndarray, idx_b: np.ndarray) -> float:
+    """1D Wasserstein-1 distance between intra-group nearest-neighbor distances (excluding self-index only)."""
+    if idx_a.shape[0] < 2 or idx_b.shape[0] < 2:
+        raise ValueError("local_diversity requires at least 2 items per group")
+
+    def _nn_dists(idx: np.ndarray) -> np.ndarray:
+        sub = dist[np.ix_(idx, idx)].copy()
+        np.fill_diagonal(sub, np.inf)
+        return sub.min(axis=1)
+
+    return wasserstein_1d(_nn_dists(idx_a), _nn_dists(idx_b))
+
+
+def _word_ngrams(text: str, n: int = 5) -> set:
+    words = text.casefold().split()
+    if len(words) < n:
+        return set()
+    return {" ".join(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+
 def build_foundation_suite(
     embed_fn: Optional[Callable[[Sequence[str]], np.ndarray]] = None,
 ) -> List[TestStatistic]:
-    """Build the 3-test Foundation Suite F_0, sharing embeddings across tests 1 and 2."""
+    """Build the 6-test Foundation Suite F_0, sharing embeddings & distance matrices across tests."""
     embed = embed_fn or embed_texts
     cache = {}
-
-    def _get_pooled_embs(pooled: Sequence[str]) -> np.ndarray:
-        key = ("pooled", tuple(pooled))
-        if key not in cache:
-            cache[key] = embed(pooled)
-        return cache[key]
-
-    def _get_ref_embs(x_ref: Sequence[str]) -> np.ndarray:
-        key = ("ref", tuple(x_ref))
-        if key not in cache:
-            cache[key] = embed(x_ref)
-        return cache[key]
-
-    def prep_semantic_dist(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
-        return pairwise_euclidean(_get_pooled_embs(pooled))
 
     def _l2_unit(arr: np.ndarray) -> np.ndarray:
         if not np.all(np.isfinite(arr)):
             raise ValueError("Non-finite embedding values")
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        if np.any(norms == 0.0):
-            raise ValueError("Zero-norm embedding vector encountered")
+        if not np.all(np.isfinite(norms)) or np.any(norms == 0.0):
+            raise ValueError("Zero-norm or non-finite-norm embedding vector encountered")
         return arr / norms
 
+    def _get_pooled_embs(pooled: Sequence[str]) -> np.ndarray:
+        key = ("pooled", tuple(pooled))
+        if key not in cache:
+            cache[key] = _l2_unit(embed(pooled))
+        return cache[key]
+
+    def _get_ref_embs(x_ref: Sequence[str]) -> np.ndarray:
+        key = ("ref", tuple(x_ref))
+        if key not in cache:
+            cache[key] = _l2_unit(embed(x_ref))
+        return cache[key]
+
+    def _get_semantic_dist(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
+        key = ("sem_dist", tuple(pooled))
+        if key not in cache:
+            cache[key] = pairwise_euclidean(_get_pooled_embs(pooled))
+        return cache[key]
+
     def prep_memorization(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
-        embs = _l2_unit(_get_pooled_embs(pooled))
-        ref_embs = _l2_unit(_get_ref_embs(x_ref))
+        embs = _get_pooled_embs(pooled)
+        ref_embs = _get_ref_embs(x_ref)
         max_sim = np.max(embs @ ref_embs.T, axis=1)
         return pairwise_euclidean(max_sim)
 
@@ -88,11 +138,29 @@ def build_foundation_suite(
         counts = np.array([float(len(t.split())) for t in pooled], dtype=np.float64)
         return pairwise_euclidean(counts)
 
+    def prep_lexical_copying(pooled: Sequence[str], x_ref: Sequence[str]) -> np.ndarray:
+        ref_grams = [_word_ngrams(t, 5) for t in x_ref]
+        scores = np.empty(len(pooled), dtype=np.float64)
+        for i, text in enumerate(pooled):
+            g = _word_ngrams(text, 5)
+            best = 0.0
+            if g:
+                for rg in ref_grams:
+                    if not rg:
+                        continue
+                    inter = len(g & rg)
+                    if inter:
+                        jacc = inter / float(len(g | rg))
+                        if jacc > best:
+                            best = jacc
+            scores[i] = best
+        return pairwise_euclidean(scores)
+
     return [
         TestStatistic(
             name="semantic_distribution",
             description="Overall semantic distribution match between synthetic and real tasks (topic coverage, diversity, mode structure).",
-            prepare=prep_semantic_dist,
+            prepare=_get_semantic_dist,
             stat=energy_distance_from_matrix,
         ),
         TestStatistic(
@@ -105,6 +173,24 @@ def build_foundation_suite(
             name="length_distribution",
             description="Full word-count distribution (both mean length and spread/tails) matches held-out real tasks.",
             prepare=prep_length_dist,
+            stat=energy_distance_from_matrix,
+        ),
+        TestStatistic(
+            name="tail_coverage",
+            description="Mean embedding distance of the worst-covered 20% real tasks to their nearest synthetic task (catches missing rare modes).",
+            prepare=_get_semantic_dist,
+            stat=tail_coverage_from_matrix,
+        ),
+        TestStatistic(
+            name="local_diversity",
+            description="1D Wasserstein-1 distance between intra-group nearest-neighbor embedding distances (catches template clusters and near-duplicates).",
+            prepare=_get_semantic_dist,
+            stat=local_diversity_from_matrix,
+        ),
+        TestStatistic(
+            name="lexical_copying",
+            description="Full distribution of max 5-gram Jaccard overlap with X_ref matches held-out real tasks (catches verbatim phrase reuse).",
+            prepare=prep_lexical_copying,
             stat=energy_distance_from_matrix,
         ),
     ]

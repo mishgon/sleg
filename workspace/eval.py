@@ -37,7 +37,7 @@ def main():
     )
     for s in report["stats"]:
         st = "pass" if s["passed"] else "FAIL"
-        print(f"  {s['name']:<24} ED={s['observed']:<10.5f} p={s['p_value']:.4f}  [{st}]")
+        print(f"  {s['name']:<24} stat={s['observed']:<10.5f} p={s['p_value']:.4f}  [{st}]")
 
 
 if __name__ == "__main__":

@@ -116,8 +116,11 @@ def main():
     )
 
     checks = [
-        ("Exact copying", res_copy, "memorization"),
-        ("Diversity/domain collapse", res_dom, "semantic_distribution"),
+        ("Exact copying (mem)", res_copy, "memorization"),
+        ("Exact copying (lex)", res_copy, "lexical_copying"),
+        ("Domain collapse (sem)", res_dom, "semantic_distribution"),
+        ("Domain collapse (tail)", res_dom, "tail_coverage"),
+        ("Domain collapse (div)", res_dom, "local_diversity"),
         ("Length collapse", res_len, "length_distribution"),
     ]
     all_sens_ok = True
@@ -146,7 +149,7 @@ def main():
         )
         print(f"  p_global = {res_g0.p_global:.4f}")
         for s in res_g0.stats:
-            print(f"    {s['name']:<24} ED={s['observed']:<10.5f} p={s['p_value']:.4f}")
+            print(f"    {s['name']:<24} stat={s['observed']:<10.5f} p={s['p_value']:.4f}")
         print()
 
     if not (null_ok and all_sens_ok):

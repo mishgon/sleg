@@ -133,7 +133,7 @@ Write a self-contained Python generator in ./generator.py that uses Python and t
 - Private Test (25 tasks, locked): Evaluated once after you pass the public leaderboard to confirm generalization without leaderboard overfitting.
 
 ## Evaluation Metric (White-Box)
-The exact evaluation code is in ./embed.py, ./stats.py, and ./perm_test.py. Given n_synth = ${EVAL_N_SYNTH} freshly generated tasks and 25 held-out test tasks, the evaluator runs 3 joint Energy Distance permutation tests — semantic_distribution, memorization (nearest-neighbor similarity to ./x_dev.json), and length_distribution — aggregated into a Westfall-Young global p-value (p_global).
+The exact evaluation code is in ./embed.py, ./stats.py, and ./perm_test.py. Given n_synth = ${EVAL_N_SYNTH} freshly generated tasks and 25 held-out test tasks, the evaluator runs 6 joint permutation tests — semantic_distribution, memorization (nearest-neighbor cosine similarity to ./x_dev.json), length_distribution, tail_coverage (worst-covered 20% real tasks), local_diversity (intra-group nearest-neighbor spacing), and lexical_copying (5-gram Jaccard overlap with ./x_dev.json) — aggregated into a Westfall-Young global p-value (p_global).
 - Pass criterion: p_global >= 0.10.
 - You may read and import ./embed.py, ./stats.py, and ./perm_test.py in your own local scripts to evaluate and analyze your generator before submitting.
 
