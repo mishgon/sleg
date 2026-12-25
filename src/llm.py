@@ -84,6 +84,17 @@ def resolve_llm_config() -> dict:
     }
 
 
+def validate_llm_credentials() -> None:
+    """Fail-fast preflight check for required provider credentials (without exposing secrets)."""
+    cfg = resolve_llm_config()
+    if cfg["backend"] == "openai":
+        base_url = os.environ.get("LLM_BASE_URL", DEFAULT_OPENROUTER_BASE_URL).strip().rstrip("/")
+        if base_url == DEFAULT_OPENROUTER_BASE_URL:
+            api_key = (os.environ.get("LLM_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or "").strip()
+            if not api_key or api_key == "EMPTY":
+                raise RuntimeError("Set OPENROUTER_API_KEY (or LLM_API_KEY) when using OpenRouter")
+
+
 def list_models() -> List[str]:
     """Return the exact ordered list of allowed model IDs for this run."""
     return list(resolve_llm_config()["allowed_models"])
@@ -123,9 +134,12 @@ def _call_openai_compat(
 ) -> str:
     base_url = os.environ.get("LLM_BASE_URL", DEFAULT_OPENROUTER_BASE_URL).strip().rstrip("/")
     model = model or os.environ.get("LLM_MODEL", DEFAULT_OPENROUTER_MODEL).strip()
-    api_key = os.environ.get("LLM_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or "EMPTY"
-    if base_url == DEFAULT_OPENROUTER_BASE_URL and api_key in ("", "EMPTY"):
-        raise RuntimeError("Set OPENROUTER_API_KEY (or LLM_API_KEY) when using OpenRouter")
+    if base_url == DEFAULT_OPENROUTER_BASE_URL:
+        api_key = (os.environ.get("LLM_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or "").strip()
+        if not api_key or api_key == "EMPTY":
+            raise RuntimeError("Set OPENROUTER_API_KEY (or LLM_API_KEY) when using OpenRouter")
+    else:
+        api_key = (os.environ.get("LLM_API_KEY") or "EMPTY").strip() or "EMPTY"
 
     messages = []
     if system_prompt:

@@ -14,18 +14,21 @@ if [ "$AGENT_CLI" = "codex" ]; then
   AGENT_MODEL="${AGENT_MODEL:-gpt-6.3-astra}"
   AGENT_EFFORT="${AGENT_EFFORT:-high}"
   AGENT_GOAL_MODE="${AGENT_GOAL_MODE:-0}"
+  AGENT_TIMEOUT_SEC="${AGENT_TIMEOUT_SEC:-7200}"
+  AGENT_MAX_TURNS=""
 elif [ "$AGENT_CLI" = "grok" ]; then
   AGENT_MODEL="${AGENT_MODEL:-grok-4.7}"
   AGENT_EFFORT="${AGENT_EFFORT:-xhigh}"
   AGENT_GOAL_MODE="${AGENT_GOAL_MODE:-1}"
+  AGENT_TIMEOUT_SEC=""
+  AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-300}"
 else
   echo "ERROR: Unsupported AGENT_CLI='$AGENT_CLI' (expected 'grok' or 'codex')" >&2
   exit 1
 fi
-AGENT_MAX_TURNS="${AGENT_MAX_TURNS:-300}"
 
-# 1. Fail fast: resolve and validate LLM config BEFORE touching workspace/ or making paid calls
-LLM_CONFIG_JSON="$(PYTHONPATH="$ROOT/src" python3 -c 'import json; from llm import resolve_llm_config; print(json.dumps(resolve_llm_config()))')"
+# 1. Fail fast: resolve and validate LLM config + credentials BEFORE touching workspace/ or making paid calls
+LLM_CONFIG_JSON="$(PYTHONPATH="$ROOT/src" python3 -c 'import json; from llm import resolve_llm_config, validate_llm_credentials; validate_llm_credentials(); print(json.dumps(resolve_llm_config()))')"
 LLM_BACKEND_RES="$(python3 -c 'import json, os, sys; print(json.loads(sys.argv[1])["backend"])' "$LLM_CONFIG_JSON")"
 LLM_DEFAULT_RES="$(python3 -c 'import json, os, sys; print(json.loads(sys.argv[1])["default_model"])' "$LLM_CONFIG_JSON")"
 LLM_POOL_RES="$(python3 -c 'import json, os, sys; print(", ".join(json.loads(sys.argv[1])["allowed_models"]))' "$LLM_CONFIG_JSON")"
@@ -36,24 +39,28 @@ RUN_DIR="$ROOT/data/runs/$RUN_ID"
 mkdir -p "$ROOT/data/runs"
 mkdir "$RUN_DIR"
 
-python3 - "$RUN_DIR/run_config.json" "$RUN_ID" "$LLM_CONFIG_JSON" "$EVAL_N_SYNTH" "$EVAL_MAX_EVALS" "$EVAL_MAX_ATTEMPTS" "$AGENT_CLI" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_MAX_TURNS" "$AGENT_GOAL_MODE" << 'EOF'
+python3 - "$RUN_DIR/run_config.json" "$RUN_ID" "$LLM_CONFIG_JSON" "$EVAL_N_SYNTH" "$EVAL_MAX_EVALS" "$EVAL_MAX_ATTEMPTS" "$AGENT_CLI" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_MAX_TURNS" "$AGENT_TIMEOUT_SEC" "$AGENT_GOAL_MODE" << 'EOF'
 import json, sys
-out, run_id, cfg_json, n_synth, max_evals, max_attempts, agent_cli, agent_model, agent_effort, max_turns, goal_mode = sys.argv[1:]
+out, run_id, cfg_json, n_synth, max_evals, max_attempts, agent_cli, agent_model, agent_effort, max_turns, timeout_sec, goal_mode = sys.argv[1:]
+cfg = {
+    "run_id": run_id,
+    "metric_visibility": "whitebox",
+    "split": "50/25/25 (dev/public_test/private_test)",
+    "llm_config": json.loads(cfg_json),
+    "n_synth": int(n_synth),
+    "max_evals": int(max_evals),
+    "max_attempts": int(max_attempts),
+    "agent_cli": agent_cli,
+    "agent_model": agent_model,
+    "agent_effort": agent_effort,
+}
+if agent_cli == "codex":
+    cfg["agent_timeout_sec"] = int(timeout_sec)
+else:
+    cfg["agent_max_turns"] = int(max_turns)
+    cfg["agent_goal_mode"] = goal_mode == "1"
 with open(out, "w", encoding="utf-8") as f:
-    json.dump({
-        "run_id": run_id,
-        "metric_visibility": "whitebox",
-        "split": "50/25/25 (dev/public_test/private_test)",
-        "llm_config": json.loads(cfg_json),
-        "n_synth": int(n_synth),
-        "max_evals": int(max_evals),
-        "max_attempts": int(max_attempts),
-        "agent_cli": agent_cli,
-        "agent_model": agent_model,
-        "agent_effort": agent_effort,
-        "agent_max_turns": int(max_turns),
-        "agent_goal_mode": goal_mode == "1",
-    }, f, indent=2)
+    json.dump(cfg, f, indent=2)
 EOF
 
 # 3. Reset workspace to immutable G_0 baseline and single-source-of-truth src/ modules
@@ -140,7 +147,7 @@ if [ "$AGENT_CLI" = "grok" ] && [ "$AGENT_GOAL_MODE" = "1" ]; then
 ${PROMPT}"
 fi
 
-echo "=== Launching Phase 1 Agent (cli=$AGENT_CLI, model=$AGENT_MODEL, effort=$AGENT_EFFORT, goal_mode=$AGENT_GOAL_MODE) ==="
+echo "=== Launching Phase 1 Agent (cli=$AGENT_CLI, model=$AGENT_MODEL, effort=$AGENT_EFFORT, budget=${AGENT_TIMEOUT_SEC:+timeout=${AGENT_TIMEOUT_SEC}s}${AGENT_MAX_TURNS:+max_turns=${AGENT_MAX_TURNS}}) ==="
 AGENT_EXIT=0
 if [ "$AGENT_CLI" = "codex" ]; then
   codex exec \
@@ -150,7 +157,21 @@ if [ "$AGENT_CLI" = "codex" ]; then
     --web-search disabled \
     --no-read-memories \
     -C "$WORKSPACE" \
-    "$PROMPT" || AGENT_EXIT=$?
+    "$PROMPT" &
+  AGENT_PID=$!
+  (
+    sleep "$AGENT_TIMEOUT_SEC"
+    if kill -0 "$AGENT_PID" 2>/dev/null; then
+      echo "=== Codex wall-clock budget (${AGENT_TIMEOUT_SEC}s) reached; stopping agent ===" >&2
+      kill -TERM "$AGENT_PID" 2>/dev/null || true
+      sleep 5
+      kill -KILL "$AGENT_PID" 2>/dev/null || true
+    fi
+  ) &
+  WATCHDOG_PID=$!
+  wait "$AGENT_PID" || AGENT_EXIT=$?
+  kill "$WATCHDOG_PID" 2>/dev/null || true
+  wait "$WATCHDOG_PID" 2>/dev/null || true
 else
   grok -m "$AGENT_MODEL" \
     --reasoning-effort "$AGENT_EFFORT" \
