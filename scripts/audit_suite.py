@@ -14,6 +14,7 @@ empirical baseline evaluation (G_0):
 
 import argparse
 import json
+import os
 import random
 import sys
 from pathlib import Path
@@ -45,9 +46,11 @@ def main():
     parser.add_argument("--n-null-trials", type=int, default=20)
     parser.add_argument("--n-synth", type=int, default=50)
     parser.add_argument("--n-perms", type=int, default=1000)
-    parser.add_argument("--max-workers", type=int, default=16)
+    parser.add_argument("--max-workers", type=int, default=2)
     parser.add_argument("--eval-g0", action="store_true", help="Also run empirical G_0 baseline diagnostic")
     args = parser.parse_args()
+    if args.eval_g0 and "SLEG_SOCKET" not in os.environ:
+        parser.error("Run python3 scripts/run.py audit to start the quota-controlled Terra service")
 
     dev_rows = json.loads((DATA_DIR / "x_dev.json").read_text(encoding="utf-8"))
     x_dev = [r["problem"] for r in dev_rows]
