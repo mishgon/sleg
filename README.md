@@ -14,10 +14,18 @@ Minimal, isolated-evaluator framework for autonomously designing a synthetic age
 
 ## Experiment
 
-Astra 6.3 Persistent writes a single `generate_one(seed: int) -> str` function.
-The only model interface is `llm.call_llm(prompt)`. Every call uses a fresh,
-tool-free GPT-6.1 Terra low thread via Codex App Server and the ChatGPT login.
-There is no model argument, fallback, or application token cap.
+Select one fixed pair per run. The same pair applies to local calls, public
+scoring, private confirmation and the inspection sample.
+
+| Backend | Researcher | Generator | Quota windows |
+| --- | --- | --- | --- |
+| `codex` (default) | GPT-6.3 Astra Persistent | GPT-6.1 Terra low | 5 hours, week |
+| `grok` | Grok 4.7 xhigh with `/goal` | Grok 4.7 low | Ultra weekly |
+
+Any algorithm satisfying the independent `generate_one(seed: int) -> str`
+contract is allowed. Model calls are optional. Use `llm.call_llm(prompt)`
+for the selected generator. Neither the candidate nor the Researcher selects
+a different model at runtime.
 
 Each research run starts with 50 dev queries, the metric sources and a
 `generator.py` stub containing only the required function signature and
@@ -30,20 +38,33 @@ private queries and 25 independent inspection samples. Both require remaining
 quota and time. A PASS means the tests did not detect a difference at this
 threshold. Adaptive selection makes the public score exploratory.
 
-This is a trusted-agent experiment. The workspace and staging rules provide
-process and contract isolation. They cannot prevent arbitrary Python from
-reading other files or making independent network calls.
+## Network and workspace
+
+Researcher commands run offline with Codex workspace-write networking disabled
+or Grok strict on Linux. Web tools are disabled. The model clients themselves
+still need connectivity. Inside the workspace, `python3 budget.py` shows the
+remaining time, submissions, attempts, quota headroom in percentage points
+and the age of the last reading. The supervisor accepts four operations via
+the workspace's `.requests/` directory. They are budget, submit, generate and
+embed. The service accepts no destination URLs.
+
+The staged Python worker runs under Bubblewrap in a separate network namespace
+with the system Python standard library, staged files and one generator socket.
+There is no unisolated fallback. This benchmark assumes a trusted Researcher.
+The CLI sandbox determines file visibility, so the workspace rule still applies.
 
 ## Run on H200
 
-Use Linux, Python 3.11+, NumPy and a recent Codex CLI with ChatGPT login
-(tested with CLI 0.180.0). The subscription must support both models.
+Use Linux with user namespaces, Bubblewrap (`bwrap`), a merged `/usr` layout
+with `/usr/bin/python3`, Python 3.11+ and NumPy. Sign in to the chosen CLI.
+Tested with Codex 0.180.0 (ChatGPT login) and Grok 2.0.25 (Ultra).
 The DRACO split is already included. From the repository root run
 
 ```bash
 python3 -m pip install -r requirements.txt
-codex login status
 source scripts/h200_env.sh
+codex login status  # Codex only
+grok usage --json   # Grok only
 ```
 
 If the local embedding endpoint is down, start it on a free GPU in a separate
@@ -54,22 +75,25 @@ CUDA_VISIBLE_DEVICES="$GPU" vllm serve Qwen/Qwen3-Embedding-8B \
   --runner pooling --host 127.0.0.1 --port 8001 --gpu-memory-utilization 0.25
 ```
 
-Run these steps separately. Inspect quota usage after the probe before scaling up.
+Run the probe and audit separately for each backend. Check usage before
+scaling up. The two research commands below are alternatives.
 
 ```bash
-python3 scripts/audit_suite.py        # calibration and sensitivity only
-python3 scripts/run.py probe          # one G0 sample, accepts --samples N
-python3 scripts/run.py audit          # also score 50 G0 samples once per setup
-./scripts/run_agent.sh                # start a fresh research run
+python3 scripts/audit_suite.py                  # no generator calls
+python3 scripts/run.py probe --backend grok     # one G0 sample
+python3 scripts/run.py audit --backend grok     # 50 G0 samples plus calibration
+./scripts/run_agent.sh --backend grok
+./scripts/run_agent.sh --backend codex
 ```
 
-Each invocation of `run.py` starts its own budget. By default the supervisor
-allows two concurrent Terra calls, 2700 seconds total, and increases of 10 and
-3 percentage points in the 5-hour and weekly windows. It polls the account
-every 45 seconds and stops on either threshold, 80% usage in either window,
-a reported decrease, or a failed read. Usage includes other sessions and can
-lag. These are approximate limits. See `./scripts/run_agent.sh --help` for
-overrides. Local model calls and both evaluation stages share the same service.
+Each invocation starts a new budget. Defaults are two concurrent generation
+calls, 2700 seconds total, +3 percentage points weekly and, for Codex only,
++10 points in the 5-hour window. Polling runs every 45 seconds. The supervisor
+stops on either threshold, 80% usage in a monitored window, a reported decrease,
+a failed read or a change in Grok pay-as-you-go spend. These limits are approximate.
+They include other sessions and usage can lag. Disable pay-as-you-go on the
+account if you need to exclude extra charges. See `./scripts/run_agent.sh --help`
+for overrides.
 
 ## Outputs
 
@@ -77,7 +101,7 @@ Each invocation prints its directory under `data/runs/`.
 
 - `run_config.json`, `quota.jsonl`, `generation.jsonl` and `stop.json` record
   settings, quota readings, generation timings/errors and the stop reason.
-- `researcher.jsonl` records Codex events including command output. The
+- `researcher.jsonl` records CLI events including command output. The
   per-run `workspace/` remains available. `history/` snapshots changed Python
   files about once a second and can miss short-lived files.
 - `eval_log.jsonl`, `batches/`, `best_generator.py` and `best_metadata.json`
