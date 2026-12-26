@@ -12,11 +12,8 @@ not an OS-level container sandbox):
     with `memorization` conditioned on the full visible dev set (`x_dev.json`).
   - Logs every submission + generator.py snapshot to data/runs/<run_id>/eval_log.jsonl and tracks
     the best generator automatically in data/runs/<run_id>/best_generator.py.
-
-Can also be invoked with `--run-once --n-synth 100` for standalone verification.
 """
 
-import argparse
 import hashlib
 import json
 import os
@@ -26,19 +23,18 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from llm import resolve_llm_config
+from terra import CONFIG
 from perm_test import run_suite_permutation_test
 from stats import build_foundation_suite
 
 DATA_DIR = ROOT / "data"
-WORKSPACE_DIR = ROOT / "workspace"
 
 # Runs inside a fresh temporary directory containing ONLY {generator.py, llm.py, x_dev.json}
 # with EMBED_* and PYTHONPATH stripped, so generator.py is self-contained and isolated by construction.
@@ -247,7 +243,7 @@ class EvalState:
         self.passed_eval_index = None
         self.best_p_global = -1.0
         self.best_eds: List[float] = []
-        self.llm_config = resolve_llm_config()
+        self.llm_config = CONFIG
 
     def _is_better(self, p_global: float, eds: List[float]) -> bool:
         if self.best_p_global < 0.0:
@@ -454,157 +450,3 @@ def make_handler(state: EvalState):
             print(f"[eval_server] {fmt % args}", flush=True)
 
     return Handler
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Hard-firewall evaluation server for Phase 1.")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("EVAL_SERVER_PORT", "8765")))
-    parser.add_argument("--gen-path", default=str(WORKSPACE_DIR / "generator.py"))
-    parser.add_argument("--run-dir", default="", help="Per-run output directory (default: data/runs/<timestamp>)")
-    parser.add_argument("--n-synth", type=int, default=int(os.environ.get("EVAL_N_SYNTH", "50")))
-    parser.add_argument("--n-perms", type=int, default=1000)
-    parser.add_argument("--max-workers", type=int, default=int(os.environ.get("EVAL_MAX_WORKERS", "16")))
-    parser.add_argument("--max-evals", type=int, default=int(os.environ.get("EVAL_MAX_EVALS", "5")))
-    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("EVAL_MAX_ATTEMPTS", "10")))
-    parser.add_argument("--alpha", type=float, default=0.10)
-    parser.add_argument(
-        "--eval-split",
-        choices=["public", "private"],
-        default="public",
-        help="Hidden test split to evaluate against (default: public -> x_test_public.json)",
-    )
-    parser.add_argument("--run-once", action="store_true", help="Run a single evaluation and exit")
-    parser.add_argument("--sample-only", action="store_true", help="Generate and save fresh tasks only (no scoring)")
-    parser.add_argument("--seed", type=int, default=300000, help="Base seed for --run-once or --sample-only")
-    parser.add_argument("--phase", default="confirmation", help="Phase label for batch metadata")
-    parser.add_argument("--save-batch", default="", help="Optional path to save the exact evaluated synthetic batch")
-    parser.add_argument("--save-critic-sample", default="", help="Optional path to save a separate inspection batch")
-    args = parser.parse_args()
-
-    x_ref = [r["problem"] for r in json.loads((DATA_DIR / "x_dev.json").read_text(encoding="utf-8"))]
-    eval_split_file = DATA_DIR / ("x_test_public.json" if args.eval_split == "public" else "x_test_private.json")
-    x_real = [r["problem"] for r in json.loads(eval_split_file.read_text(encoding="utf-8"))]
-    gen_path = Path(args.gen_path)
-
-    if args.sample_only:
-        out_str = args.save_critic_sample or args.save_batch
-        if not out_str:
-            parser.error("--sample-only requires --save-critic-sample or --save-batch")
-        out = Path(out_str)
-        llm_cfg = resolve_llm_config()
-        gen_code = gen_path.read_text(encoding="utf-8")
-        code_sha = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
-        tasks, task_seeds = sample_isolated(
-            gen_code=gen_code,
-            n=args.n_synth,
-            base_seed=args.seed,
-            max_workers=args.max_workers,
-        )
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(
-            json.dumps(
-                {
-                    "phase": args.phase,
-                    "base_seed": args.seed,
-                    "task_seeds": task_seeds,
-                    "generator_path": str(gen_path),
-                    "generator_sha256": code_sha,
-                    "llm_config": llm_cfg,
-                    "tasks": tasks,
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        print(f"Saved {len(tasks)} fresh tasks (no scoring) -> {out}", flush=True)
-        return
-
-    if args.run_once:
-        llm_cfg = resolve_llm_config()
-        gen_code = gen_path.read_text(encoding="utf-8")
-        code_sha = hashlib.sha256(gen_code.encode("utf-8")).hexdigest()[:16]
-        batch_path = Path(args.save_batch) if args.save_batch else None
-        report, _ = evaluate_once(
-            gen_code=gen_code,
-            x_ref=x_ref,
-            x_real=x_real,
-            n_synth=args.n_synth,
-            base_seed=args.seed,
-            n_perms=args.n_perms,
-            max_workers=args.max_workers,
-            alpha=args.alpha,
-            save_batch_path=batch_path,
-            batch_meta={
-                "phase": args.phase,
-                "eval_split": args.eval_split,
-                "generator_path": str(gen_path),
-                "generator_sha256": code_sha,
-                "llm_config": llm_cfg,
-            },
-        )
-        report["phase"] = args.phase
-        report["eval_split"] = args.eval_split
-        report["generator_sha256"] = code_sha
-        report["llm_config"] = llm_cfg
-        print(json.dumps(report, indent=2))
-        if args.save_critic_sample:
-            critic_tasks, critic_seeds = sample_isolated(
-                gen_code=gen_code,
-                n=len(x_real),
-                base_seed=args.seed + 100000,
-                max_workers=args.max_workers,
-            )
-            out = Path(args.save_critic_sample)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(
-                json.dumps(
-                    {
-                        "phase": "critic_sample",
-                        "base_seed": args.seed + 100000,
-                        "task_seeds": critic_seeds,
-                        "generator_sha256": code_sha,
-                        "tasks": critic_tasks,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-            print(f"Saved {len(critic_tasks)} independent inspection tasks -> {out}", file=sys.stderr)
-        return
-
-    run_id = Path(args.run_dir).name if args.run_dir else time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    run_dir = Path(args.run_dir) if args.run_dir else (DATA_DIR / "runs" / run_id)
-
-    state = EvalState(
-        gen_path=gen_path,
-        run_dir=run_dir,
-        run_id=run_id,
-        x_ref=x_ref,
-        x_real=x_real,
-        n_synth=args.n_synth,
-        n_perms=args.n_perms,
-        max_workers=args.max_workers,
-        max_evals=args.max_evals,
-        max_attempts=args.max_attempts,
-        alpha=args.alpha,
-    )
-    server = HTTPServer((args.host, args.port), make_handler(state))
-    print(
-        f"[eval_server] Listening on http://{args.host}:{args.port} "
-        f"(split={args.eval_split}, n_synth={args.n_synth}, n_real={len(x_real)}, "
-        f"max_evals={args.max_evals}, max_workers={args.max_workers})",
-        flush=True,
-    )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-
-
-if __name__ == "__main__":
-    main()
