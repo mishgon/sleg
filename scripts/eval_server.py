@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Isolated evaluation server for Phase 1.
 
-Design & statistical guarantees (process/contract isolation for trusted-agent experiments;
-not an OS-level container sandbox):
+Design and statistical guarantees for trusted-agent experiments:
   - Holds X_test_public and X_test_private outside workspace/.
   - Stages the exact submitted generator source string in a fresh temporary directory containing
-    ONLY {generator.py, llm.py, query-only x_dev.json} with EMBED_* and PYTHONPATH stripped,
-    enforcing single-file self-containment and metric isolation by construction.
+    ONLY {generator.py, llm.py, query-only x_dev.json}. Bubblewrap isolates the worker
+    from the host network and clears the inherited environment.
   - Controls seed, n_synth, and submission budget server-side.
   - Computes exact joint permutation tests + Westfall-Young min-p (`p_global`) on F_0,
     with `memorization` conditioned on the full visible dev set (`x_dev.json`).
@@ -25,14 +24,12 @@ import tempfile
 import threading
 import time
 from dataclasses import asdict
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from terra import CONFIG
 from perm_test import run_suite_permutation_test
 from stats import build_foundation_suite
 
@@ -172,15 +169,22 @@ def sample_isolated(
                 "max_workers": max_workers,
             }
         )
-        blocked_env = {"EMBED_BASE_URL", "EMBED_API_KEY", "EMBED_MODEL", "PYTHONPATH"}
-        worker_env = {k: v for k, v in os.environ.items() if k not in blocked_env}
-        cmd = [sys.executable, "-c", _WORKER_SCRIPT]
+        # Only the fixed generation socket crosses the worker's network namespace.
+        cmd = [
+            "bwrap", "--unshare-all", "--die-with-parent", "--clearenv",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "lib",
+            "--symlink", "usr/lib64", "lib64", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--bind", stage, stage, "--chdir", stage,
+            "--ro-bind", os.environ["SLEG_SOCKET"], "/generator.sock",
+            "--setenv", "SLEG_SOCKET", "/generator.sock",
+            "--", "/usr/bin/python3", "-I", "-S", "-c", _WORKER_SCRIPT,
+        ]
         if workers is None:
             # The audit CLI and its children share the supervisor's process group.
-            subprocess.run(cmd, input=payload, text=True, cwd=stage, env=worker_env,
+            subprocess.run(cmd, input=payload, text=True,
                            check=True, timeout=timeout, stdout=subprocess.DEVNULL)
         else:
-            workers.run(cmd, payload, timeout=timeout, cwd=stage, env=worker_env)
+            workers.run(cmd, payload, timeout=timeout)
         if not result_file.exists():
             raise RuntimeError("Generator subprocess did not write result file")
         data = json.loads(result_file.read_text(encoding="utf-8"))
@@ -257,6 +261,7 @@ class EvalState:
         max_evals: int,
         max_attempts: int,
         alpha: float,
+        llm_config: dict,
         workers: Workers,
     ):
         self.workers = workers
@@ -282,7 +287,7 @@ class EvalState:
         self.passed_eval_index = None
         self.best_p_global = -1.0
         self.best_eds: List[float] = []
-        self.llm_config = CONFIG
+        self.llm_config = llm_config
 
     def _is_better(self, p_global: float, eds: List[float]) -> bool:
         if self.best_p_global < 0.0:
@@ -440,59 +445,6 @@ class EvalState:
                 ],
             }
             return 200, public_report
-
-
-def make_handler(state: EvalState):
-    class Handler(BaseHTTPRequestHandler):
-        def _send(self, code: int, payload: Dict[str, Any]):
-            body = json.dumps(payload, indent=2).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self):
-            if self.path == "/health":
-                self._send(
-                    200,
-                    {
-                        "status": "ok",
-                        "run_id": state.run_id,
-                        "in_flight": state.in_flight,
-                        "eval_count": state.eval_count,
-                        "max_evals": state.max_evals,
-                    },
-                )
-            else:
-                self._send(404, {"error": "not found"})
-
-        def do_POST(self):
-            if self.path == "/eval":
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                    raw = self.rfile.read(length) if length > 0 else b""
-                    body = json.loads(raw.decode("utf-8")) if raw else {}
-                except Exception:
-                    body = {}
-                if not isinstance(body, dict) or body.get("submit") is not True:
-                    self._send(
-                        400,
-                        {"error": 'Missing {"submit": true} payload; use `python3 eval.py` to submit (use GET /health to check server status).'},
-                    )
-                    return
-                code, payload = state.handle_eval()
-                try:
-                    self._send(code, payload)
-                except ConnectionError:
-                    pass  # The Researcher may have exited during evaluation.
-            else:
-                self._send(404, {"error": "not found"})
-
-        def log_message(self, fmt, *args):
-            print(f"[eval_server] {fmt % args}", flush=True)
-
-    return Handler
 
 
 if __name__ == "__main__":

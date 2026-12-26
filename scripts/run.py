@@ -9,11 +9,11 @@ import shutil
 import signal
 import sys
 import tempfile
-import threading
 import time
 from contextlib import asynccontextmanager
-from http.server import HTTPServer
+from pathlib import Path
 
+import grok
 import terra
 from eval_server import (
     DATA_DIR,
@@ -21,25 +21,29 @@ from eval_server import (
     EvalState,
     Workers,
     evaluate_once,
-    make_handler,
     sample_isolated,
 )
+from generation import service
+from local_tools import Budget, local_tools
 
 POLL_SECONDS = 45
-RESEARCHER = {"model": "gpt-6.3-astra", "effort": "persistent"}
+PROVIDERS = {"codex": terra, "grok": grok}
 PROMPT = """Pass the DRACO public test (p_global >= 0.10) within {submissions} scored
 submissions and {attempts} total attempts including errors. Submit with python3 eval.py.
-The run stops on the first PASS or when either budget is exhausted.
+Run python3 budget.py for remaining time, submissions, attempts and quota.
+The run stops on the first PASS or when any limit is reached.
 
 Implement generate_one(seed: int) -> str in generator.py. Return one independent
-synthetic user request from the same distribution as the real requests. Use only
-llm.call_llm(prompt) for model calls (GPT-6.1 Terra, low). No cross-call state.
+synthetic user request from the same distribution as the real requests. Any algorithm
+is allowed. Model calls are optional and must use llm.call_llm(prompt) ({model}, {effort}).
+No cross-call state. Internet access is disabled.
 The evaluator stages only generator.py, llm.py and x_dev.json with the Python
 standard library. Each submission compares 50 fresh tasks with 25 hidden tasks.
 A public PASS triggers one independent private evaluation.
 
 Stay inside this workspace. You may read dataset_spec.md, x_dev.json, eval.py,
-llm.py, embed.py, stats.py and perm_test.py. Leave these files unchanged.
+llm.py, embed.py, stats.py, perm_test.py, budget.py and _local.py. Leave these files
+and the .requests transport directory unchanged.
 """
 
 
@@ -54,14 +58,28 @@ def tasks(split):
 def workspace(folder):
     work = folder / "workspace"
     work.mkdir()
+    (work / ".requests").mkdir()
     for src, files in [
-        (ROOT / "src", ["embed.py", "stats.py", "perm_test.py", "llm.py"]),
-        (ROOT / "workspace", ["dataset_spec.md", "eval.py", "x_dev.json"]),
+        (ROOT / "src", ["stats.py", "perm_test.py"]),
+        (
+            ROOT / "workspace",
+            [
+                "dataset_spec.md",
+                "eval.py",
+                "x_dev.json",
+                "llm.py",
+                "embed.py",
+                "budget.py",
+                "_local.py",
+            ],
+        ),
     ]:
         for name in files:
             shutil.copyfile(src / name, work / name)
             (work / name).chmod(0o444)
-    shutil.copyfile(ROOT / "scripts/g0_baseline.py", work / "generator.py")
+    (work / "generator.py").write_text(
+        "def generate_one(seed: int) -> str:\n    raise NotImplementedError\n"
+    )
     return work
 
 
@@ -93,9 +111,18 @@ def terminal(state):
         state.lock.release()
 
 
+def python_sources(work):
+    for directory, children, files in os.walk(work):
+        if ".requests" in children:
+            children.remove(".requests")
+        for name in files:
+            if name.endswith(".py"):
+                yield Path(directory) / name
+
+
 def snapshot(work, seen):
     """Save changed Python sources, including short-lived local experiments."""
-    for path in work.rglob("*.py"):
+    for path in python_sources(work):
         if path.is_symlink() or not path.is_file():
             continue
         try:
@@ -110,36 +137,18 @@ def snapshot(work, seen):
             target.write_bytes(source)
 
 
-async def research(state, args):
+async def research(state, args, budget, generate):
     work = state.gen_path.parent
     seen = {}
     snapshot(work, seen)
-    cmd = [
-        "codex",
-        "exec",
-        "--model",
-        RESEARCHER["model"],
-        "--effort",
-        RESEARCHER["effort"],
-        "--sandbox",
-        "workspace-write",
-        "-c",
-        "sandbox_workspace_write.network_access=true",
-        "--web-search",
-        "disabled",
-        "--no-read-memories",
-        "--no-subagents",
-        "--json",
-        PROMPT.format(**vars(args)),
-    ]
-    with HTTPServer(("127.0.0.1", 0), make_handler(state)) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        env = dict(os.environ, EVAL_SERVER_PORT=str(server.server_port))
+    provider = PROVIDERS[args.backend]
+    prompt = PROMPT.format(**vars(args), **provider.CONFIG)
+    cmd = provider.researcher_command(prompt)
+    async with local_tools(work, state, budget, generate):
         try:
             with (state.run_dir / "researcher.jsonl").open("w") as log:
                 async with process(
-                    *cmd, cwd=work, env=env, stdout=log, stdin=asyncio.subprocess.DEVNULL
+                    *cmd, cwd=work, stdout=log, stdin=asyncio.subprocess.DEVNULL
                 ) as proc:
                     while proc.returncode is None:
                         snapshot(work, seen)
@@ -152,8 +161,6 @@ async def research(state, args):
                             state.run_dir / "researcher_error.json", {"exit_code": proc.returncode}
                         )
         finally:
-            # HTTPServer completes an accepted submission before shutdown.
-            await asyncio.to_thread(server.shutdown)
             snapshot(work, seen)
 
     # The CLI may fail while an accepted submission is still being scored.
@@ -168,7 +175,7 @@ def confirm(state):
     meta = json.loads(state.best_meta_file.read_text())
     info = {
         "generator_sha256": meta["generator_sha256"],
-        "llm_config": terra.CONFIG,
+        "llm_config": state.llm_config,
         "phase": "private_test_confirmation",
         "eval_split": "private",
     }
@@ -204,7 +211,7 @@ def confirm(state):
         raise RuntimeError(report["error"])
 
 
-async def experiment(folder, args, workers):
+async def experiment(folder, args, workers, budget, generate):
     if args.mode == "audit":
         async with process(
             sys.executable,
@@ -240,9 +247,10 @@ async def experiment(folder, args, workers):
         max_evals=args.submissions,
         max_attempts=args.attempts,
         alpha=0.10,
+        llm_config=PROVIDERS[args.backend].CONFIG,
         workers=workers,
     )
-    reason = await research(state, args)
+    reason = await research(state, args, budget, generate)
     if state.passed:
         await asyncio.to_thread(confirm, state)
         return "public PASS"
@@ -251,40 +259,35 @@ async def experiment(folder, args, workers):
     return reason
 
 
-async def read_usage(folder):
-    values = await asyncio.wait_for(terra.usage(), 15)
+async def read_usage(folder, provider):
+    values = await asyncio.wait_for(provider.usage(), 20)
     with (folder / "quota.jsonl").open("a") as f:
-        print(json.dumps({"timestamp": time.time(), "used_percent": values}), file=f)
+        print(json.dumps({"timestamp": time.time(), "usage": values}), file=f)
     return values
 
 
-def check_usage(current, previous, limits):
-    for value, old, limit in zip(current, previous, limits):
-        if value >= limit or value < old:
-            raise RuntimeError(f"Codex quota threshold or reset: {current}, limits {limits}")
-
-
 async def guarded(folder, args):
-    previous = await read_usage(folder)
-    limits = [min(80, x + d) for x, d in zip(previous, (args.hours_pp, args.week_pp))]
-    check_usage(previous, previous, limits)
-    print(f"5h/week used % {previous}, stop at {limits}", flush=True)
+    deadline = time.monotonic() + args.seconds
+    provider = PROVIDERS[args.backend]
+    initial = await read_usage(folder, provider)
+    budget = Budget(deadline, initial, args.hours_pp, args.week_pp)
+    print(f"Usage {initial}, stop at {budget.limits}", flush=True)
     with tempfile.TemporaryDirectory(prefix="sleg_") as tmp:
-        path = os.path.join(tmp, "terra.sock")
+        path = os.path.join(tmp, "generator.sock")
         os.environ["SLEG_SOCKET"] = path
         workers = Workers()
         run = None
         try:
-            async with terra.service(path, args.workers, folder / "generation.jsonl"):
-                run = asyncio.create_task(experiment(folder, args, workers))
+            async with service(
+                path, args.workers, folder / "generation.jsonl", provider.generate
+            ) as generate:
+                run = asyncio.create_task(experiment(folder, args, workers, budget, generate))
                 while not run.done():
                     done, _ = await asyncio.wait([run], timeout=POLL_SECONDS)
                     if not done:
-                        current = await read_usage(folder)
-                        check_usage(current, previous, limits)
-                        previous = current
+                        budget.update(await read_usage(folder, provider))
                 reason = run.result()
-                await read_usage(folder)
+                budget.update(await read_usage(folder, provider))
                 return reason
         finally:
             # Stop generation before draining an accepted eval on quota or timeout.
@@ -305,6 +308,7 @@ async def supervise(folder, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["probe", "audit", "agent"])
+    parser.add_argument("--backend", choices=PROVIDERS, default="codex")
     for name, default in [
         ("workers", 2),
         ("samples", 1),
@@ -316,14 +320,15 @@ def main():
     ]:
         parser.add_argument("--" + name, type=int, default=default)
     args = parser.parse_args()
-    if any(v <= 0 for k, v in vars(args).items() if k != "mode"):
+    if any(v <= 0 for k, v in vars(args).items() if k not in ("mode", "backend")):
         parser.error("All budgets and counts must be positive")
+    provider = PROVIDERS[args.backend]
     folder = DATA_DIR / "runs" / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     folder.mkdir(parents=True, mode=0o700)
     print(folder, flush=True)
     write(
         folder / "run_config.json",
-        dict(**vars(args), researcher=RESEARCHER, llm_config=terra.CONFIG),
+        dict(**vars(args), researcher=provider.RESEARCHER, llm_config=provider.CONFIG),
     )
     try:
         reason = asyncio.run(supervise(folder, args))

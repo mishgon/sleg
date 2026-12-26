@@ -1,33 +1,15 @@
-#!/usr/bin/env python3
-"""Read-only client for the external firewall evaluation server."""
+"""Submit generator.py to the public evaluator."""
 
-import json
-import os
 import sys
-import urllib.error
-import urllib.request
+
+from _local import request
 
 
 def main():
-    port = os.environ.get("EVAL_SERVER_PORT", "8765")
-    url = f"http://127.0.0.1:{port}/eval"
-    req = urllib.request.Request(
-        url,
-        data=b'{"submit": true}',
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
     try:
-        with urllib.request.urlopen(req, timeout=960) as resp:
-            report = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        print(f"EVAL ERROR ({exc.code}): {body}", file=sys.stderr)
-        sys.exit(1)
-    except Exception as exc:
-        print(f"EVAL CONNECTION ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
+        report = request("submit")
+    except RuntimeError as exc:
+        sys.exit(f"EVAL ERROR: {exc}")
 
     status_global = "PASS" if report["passed_global"] else "FAIL"
     print(

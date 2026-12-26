@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import signal
-import time
 from contextlib import asynccontextmanager
 
 MODEL = "gpt-6.1-terra"
@@ -66,7 +65,7 @@ async def usage():
         windows = [limits[k] for k in ("primary", "secondary")]
         if [w["windowDurationMins"] for w in windows] != [300, 10080]:
             raise ValueError("Unexpected Codex quota windows")
-        return [w["usedPercent"] for w in windows]
+        return {"5h": windows[0]["usedPercent"], "week": windows[1]["usedPercent"]}
 
 
 async def generate(prompt):
@@ -105,62 +104,35 @@ async def generate(prompt):
                 return answer
 
 
-@asynccontextmanager
-async def service(path, workers, log):
-    """Share concurrency and usage accounting across local and scored generation."""
-    slots = asyncio.Semaphore(workers)
-    active = set()
+RESEARCHER = {"model": "gpt-6.3-astra", "effort": "persistent"}
+SANDBOX_CONFIG = [
+    "-c",
+    'sandbox_mode="workspace-write"',
+    "-c",
+    "sandbox_workspace_write.network_access=false",
+]
 
-    async def respond(reader, writer, prompt):
-        async with slots:
-            if reader.at_eof():
-                return
-            started = time.monotonic()
-            record = {"timestamp": time.time(), "input_chars": len(prompt)}
-            try:
-                answer = await asyncio.wait_for(generate(prompt), 120)
-                reply = {"text": answer}
-                record["output_chars"] = len(answer)
-            except asyncio.CancelledError:
-                record["error"] = "cancelled"
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                reply = {"error": str(exc) or type(exc).__name__}
-                record["error"] = reply["error"]
-            finally:
-                record["seconds"] = round(time.monotonic() - started, 3)
-                with log.open("a") as f:
-                    print(json.dumps(record), file=f)
-        writer.write(json.dumps(reply).encode())
-        await writer.drain()
 
-    async def handle(reader, writer):
-        task = asyncio.current_task()
-        active.add(task)
-        try:
-            # One length-prefixed request. EOF now signals a disconnected caller.
-            size = int.from_bytes(await reader.readexactly(4), "big")
-            prompt = (await reader.readexactly(size)).decode()
-            reply = asyncio.create_task(respond(reader, writer, prompt))
-            disconnect = asyncio.create_task(reader.read(1))
-            try:
-                await asyncio.wait([reply, disconnect], return_when=asyncio.FIRST_COMPLETED)
-                if reply.done():
-                    reply.result()
-            finally:
-                reply.cancel()
-                disconnect.cancel()
-                await asyncio.gather(reply, disconnect, return_exceptions=True)
-        except (OSError, asyncio.IncompleteReadError, UnicodeDecodeError):
-            pass  # The client may exit before sending or reading a full frame.
-        finally:
-            writer.close()
-            active.discard(task)
-
-    async with await asyncio.start_unix_server(handle, path):
-        try:
-            yield
-        finally:
-            for task in active:
-                task.cancel()
-            await asyncio.gather(*active, return_exceptions=True)
+def researcher_command(prompt):
+    return [
+        "codex",
+        "exec",
+        "--model",
+        RESEARCHER["model"],
+        "--effort",
+        RESEARCHER["effort"],
+        *SANDBOX_CONFIG,
+        "-c",
+        'approval_policy="never"',
+        "--ignore-user-config",
+        "--disable",
+        "apps",
+        "--disable",
+        "plugins",
+        "--web-search",
+        "disabled",
+        "--no-read-memories",
+        "--no-subagents",
+        "--json",
+        prompt,
+    ]

@@ -1,4 +1,4 @@
-"""Text generation through the experiment's fixed Terra low service."""
+"""Text generation through the experiment's fixed generation service."""
 
 import json
 import os
