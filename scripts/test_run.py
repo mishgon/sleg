@@ -36,6 +36,14 @@ sleep 60
     async def start(self):
         return await asyncio.wait_for(run.guarded(self.folder, self.args), timeout=8)
 
+    def test_researcher_starts_from_scratch(self):
+        work = run.workspace(self.folder)
+        self.assertEqual(
+            (work / "generator.py").read_text().strip(),
+            "def generate_one(seed: int) -> str:\n    raise NotImplementedError",
+        )
+        self.assertFalse((work / "g0_baseline.py").exists())
+
     async def test_probe_uses_staged_client(self):
         self.args.mode = "probe"
         self.assertEqual(await self.start(), "probe complete")

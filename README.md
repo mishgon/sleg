@@ -19,7 +19,9 @@ The only model interface is `llm.call_llm(prompt)`. Every call uses a fresh,
 tool-free GPT-6.1 Terra low thread via Codex App Server and the ChatGPT login.
 There is no model argument, fallback, or application token cap.
 
-Each run gets a clean workspace with 50 dev queries and the metric sources.
+Each research run starts with 50 dev queries, the metric sources and a
+`generator.py` stub containing only the required function signature and
+`raise NotImplementedError`. Only the probe and audit use G₀.
 The evaluator stages only the candidate, client and dev queries. Each public
 submission compares 50 fresh samples with the same 25 hidden queries. Search
 ends on the first `p_global >= 0.10`, 20 scored submissions or 25 attempts

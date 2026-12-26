@@ -61,7 +61,9 @@ def workspace(folder):
         for name in files:
             shutil.copyfile(src / name, work / name)
             (work / name).chmod(0o444)
-    shutil.copyfile(ROOT / "scripts/g0_baseline.py", work / "generator.py")
+    (work / "generator.py").write_text(
+        "def generate_one(seed: int) -> str:\n    raise NotImplementedError\n"
+    )
     return work
 
 
