@@ -33,6 +33,7 @@ async def app_server():
     async def request(method, **params):
         msg = {"method": method, "params": params, "id": 1}
         proc.stdin.write(json.dumps(msg).encode() + b"\n")
+        await proc.stdin.drain()
         while True:
             reply = await receive()
             if reply.get("id") == 1:
@@ -47,6 +48,7 @@ async def app_server():
             capabilities={"experimentalApi": True},
         )
         proc.stdin.write(b'{"method":"initialized"}\n')
+        await proc.stdin.drain()
         yield request, receive
     finally:
         if proc.returncode is None:
@@ -109,30 +111,48 @@ async def service(path, workers, log):
     slots = asyncio.Semaphore(workers)
     active = set()
 
+    async def respond(reader, writer, prompt):
+        async with slots:
+            if reader.at_eof():
+                return
+            started = time.monotonic()
+            record = {"timestamp": time.time(), "input_chars": len(prompt)}
+            try:
+                answer = await asyncio.wait_for(generate(prompt), 120)
+                reply = {"text": answer}
+                record["output_chars"] = len(answer)
+            except asyncio.CancelledError:
+                record["error"] = "cancelled"
+                raise
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                reply = {"error": str(exc) or type(exc).__name__}
+                record["error"] = reply["error"]
+            finally:
+                record["seconds"] = round(time.monotonic() - started, 3)
+                with log.open("a") as f:
+                    print(json.dumps(record), file=f)
+        writer.write(json.dumps(reply).encode())
+        await writer.drain()
+
     async def handle(reader, writer):
         task = asyncio.current_task()
         active.add(task)
         try:
-            prompt = (await reader.read()).decode()
-            async with slots:
-                started = time.monotonic()
-                record = {"timestamp": time.time(), "input_chars": len(prompt)}
-                try:
-                    answer = await asyncio.wait_for(generate(prompt), 120)
-                    reply = {"text": answer}
-                    record["output_chars"] = len(answer)
-                except asyncio.CancelledError:
-                    record["error"] = "cancelled"
-                    raise
-                except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                    reply = {"error": str(exc) or type(exc).__name__}
-                    record["error"] = reply["error"]
-                finally:
-                    record["seconds"] = round(time.monotonic() - started, 3)
-                    with log.open("a") as f:
-                        print(json.dumps(record), file=f)
-            writer.write(json.dumps(reply).encode())
-            await writer.drain()
+            # One length-prefixed request. EOF now signals a disconnected caller.
+            size = int.from_bytes(await reader.readexactly(4), "big")
+            prompt = (await reader.readexactly(size)).decode()
+            reply = asyncio.create_task(respond(reader, writer, prompt))
+            disconnect = asyncio.create_task(reader.read(1))
+            try:
+                await asyncio.wait([reply, disconnect], return_when=asyncio.FIRST_COMPLETED)
+                if reply.done():
+                    reply.result()
+            finally:
+                reply.cancel()
+                disconnect.cancel()
+                await asyncio.gather(reply, disconnect, return_exceptions=True)
+        except (OSError, asyncio.IncompleteReadError, UnicodeDecodeError):
+            pass  # The client may exit before sending or reading a full frame.
         finally:
             writer.close()
             active.discard(task)

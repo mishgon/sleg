@@ -11,8 +11,8 @@ def call_llm(prompt: str) -> str:
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(900)
         client.connect(os.environ["SLEG_SOCKET"])
-        client.sendall(prompt.encode())
-        client.shutdown(socket.SHUT_WR)
+        data = prompt.encode()
+        client.sendall(len(data).to_bytes(4, "big") + data)
         with client.makefile("rb") as stream:
             reply = json.load(stream)
     if "error" in reply:

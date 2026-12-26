@@ -15,7 +15,15 @@ from contextlib import asynccontextmanager
 from http.server import HTTPServer
 
 import terra
-from eval_server import DATA_DIR, ROOT, EvalState, evaluate_once, make_handler, sample_isolated
+from eval_server import (
+    DATA_DIR,
+    ROOT,
+    EvalState,
+    Workers,
+    evaluate_once,
+    make_handler,
+    sample_isolated,
+)
 
 POLL_SECONDS = 45
 RESEARCHER = {"model": "gpt-6.3-astra", "effort": "persistent"}
@@ -140,12 +148,18 @@ async def research(state, args):
                             return reason
                         await asyncio.sleep(1)
                     if proc.returncode:
-                        raise RuntimeError(f"Researcher exited with code {proc.returncode}")
-                    return terminal(state) or "Researcher exited"
+                        write(
+                            state.run_dir / "researcher_error.json", {"exit_code": proc.returncode}
+                        )
         finally:
             # HTTPServer completes an accepted submission before shutdown.
             await asyncio.to_thread(server.shutdown)
             snapshot(work, seen)
+
+    # The CLI may fail while an accepted submission is still being scored.
+    if proc.returncode and not state.passed:
+        raise RuntimeError(f"Researcher exited with code {proc.returncode}")
+    return terminal(state) or "Researcher exited"
 
 
 def confirm(state):
@@ -169,11 +183,14 @@ def confirm(state):
             gen_code=code,
             save_batch_path=folder / "batches/private_test_confirmation.json",
             batch_meta=info,
+            workers=state.workers,
         )
     except Exception as exc:  # noqa: BLE001 - keep the inspection sample independent
         report = {"status": "error", "error": str(exc)}
     write(folder / "private_test_report.json", {**info, **report})
-    sample, seeds = sample_isolated(25, 300000, state.max_workers, gen_code=code)
+    sample, seeds = sample_isolated(
+        25, 300000, state.max_workers, gen_code=code, workers=state.workers
+    )
     write(
         folder / "final_synth_critic.json",
         {
@@ -187,7 +204,7 @@ def confirm(state):
         raise RuntimeError(report["error"])
 
 
-async def experiment(folder, args):
+async def experiment(folder, args, workers):
     if args.mode == "audit":
         async with process(
             sys.executable,
@@ -206,6 +223,7 @@ async def experiment(folder, args):
             5000,
             args.workers,
             gen_path=ROOT / "scripts/g0_baseline.py",
+            workers=workers,
         )
         write(folder / "probe.json", batch)
         return "probe complete"
@@ -222,6 +240,7 @@ async def experiment(folder, args):
         max_evals=args.submissions,
         max_attempts=args.attempts,
         alpha=0.10,
+        workers=workers,
     )
     reason = await research(state, args)
     if state.passed:
@@ -253,10 +272,11 @@ async def guarded(folder, args):
     with tempfile.TemporaryDirectory(prefix="sleg_") as tmp:
         path = os.path.join(tmp, "terra.sock")
         os.environ["SLEG_SOCKET"] = path
+        workers = Workers()
         run = None
         try:
             async with terra.service(path, args.workers, folder / "generation.jsonl"):
-                run = asyncio.create_task(experiment(folder, args))
+                run = asyncio.create_task(experiment(folder, args, workers))
                 while not run.done():
                     done, _ = await asyncio.wait([run], timeout=POLL_SECONDS)
                     if not done:
@@ -268,6 +288,7 @@ async def guarded(folder, args):
                 return reason
         finally:
             # Stop generation before draining an accepted eval on quota or timeout.
+            workers.stop()
             if run:
                 run.cancel()
                 await asyncio.gather(run, return_exceptions=True)

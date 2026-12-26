@@ -72,6 +72,85 @@ sleep 60
             await self.start()
         self.assertTrue(cancelled.is_set())
 
+    async def test_deadline_reaps_probe_without_terra(self):
+        self.args.mode = "probe"
+        pid = self.folder / "pid"
+        code = f"""
+import os, time
+from pathlib import Path
+Path({str(pid)!r}).write_text(str(os.getpid()))
+time.sleep(60)
+"""
+        original = run.sample_isolated
+
+        def blocking(*args, **kwargs):
+            return original(*args, gen_code=code, **kwargs)
+
+        with patch("run.sample_isolated", blocking), self.assertRaises(TimeoutError):
+            await asyncio.wait_for(run.guarded(self.folder, self.args), 0.5)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
+        self.generate.assert_not_awaited()
+
+    async def test_quota_stops_public_worker(self):
+        pid = self.folder / "pid"
+        cli = self.folder / "codex"
+        cli.write_text(f"""#!/bin/sh
+cat >generator.py <<'PYTHON'
+import os, time
+from pathlib import Path
+Path({str(pid)!r}).write_text(str(os.getpid()))
+time.sleep(60)
+PYTHON
+exec python3 eval.py
+""")
+        terra.usage.side_effect = lambda: [10, 8] if pid.exists() else [10, 5]
+        with (
+            patch.object(run, "POLL_SECONDS", 0.05),
+            self.assertRaisesRegex(RuntimeError, "quota threshold"),
+        ):
+            await self.start()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
+        self.generate.assert_not_awaited()
+
+    async def test_disconnected_requests_release_slot(self):
+        path = str(self.folder / "service.sock")
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def generate(prompt):
+            if prompt == "first":
+                started.set()
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    cancelled.set()
+            return prompt
+
+        async def connect(prompt):
+            reader, writer = await asyncio.open_unix_connection(path)
+            data = prompt.encode()
+            writer.write(len(data).to_bytes(4, "big") + data)
+            await writer.drain()
+            return reader, writer
+
+        self.generate.side_effect = generate
+        async with asyncio.timeout(3), terra.service(path, 1, self.folder / "calls"):
+            _, first = await connect("first")
+            await started.wait()
+            _, second = await connect("queued")
+            reader, last = await connect("last")
+            second.close()
+            await second.wait_closed()
+            first.close()
+            await first.wait_closed()
+            await cancelled.wait()
+            self.assertEqual(json.loads(await reader.read()), {"text": "last"})
+            last.close()
+            await last.wait_closed()
+        self.assertEqual([c.args[0] for c in self.generate.await_args_list], ["first", "last"])
+
     def test_windows(self):
         for values in ([20, 5], [10, 8], [9, 5], [10, 0]):
             with self.assertRaises(RuntimeError):
@@ -110,6 +189,12 @@ sleep 60
 
     async def test_public_pass(self):
         await self.check_scored(True)
+
+    async def test_pass_survives_cli_failure(self):
+        (self.folder / "codex").write_text("#!/bin/sh\npython3 eval.py && exit 7\n")
+        await self.check_scored(True)
+        error = json.loads((self.folder / "researcher_error.json").read_text())
+        self.assertEqual(error["exit_code"], 7)
 
     async def test_public_fail(self):
         await self.check_scored(False)

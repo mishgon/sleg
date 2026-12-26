@@ -18,11 +18,13 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -92,6 +94,52 @@ def _query_only_dev_json() -> str:
     return json.dumps(stripped, indent=2, ensure_ascii=False)
 
 
+class Workers:
+    """Own the synchronous subprocesses used by evaluation threads."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = set()
+        self.stopped = False
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            active = list(self.active)
+            for proc in active:
+                self._kill(proc)
+        for proc in active:
+            proc.wait()
+
+    @staticmethod
+    def _kill(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def run(self, cmd, payload, timeout=900, **kwargs):
+        with self.lock:
+            if self.stopped:
+                raise RuntimeError("Experiment stopped")
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=True, **kwargs,
+            )
+            self.active.add(proc)
+        with proc:
+            try:
+                stdout, stderr = proc.communicate(payload, timeout=timeout)
+            finally:
+                with self.lock:
+                    self.active.remove(proc)
+                    if proc.returncode is None:
+                        self._kill(proc)
+        if proc.returncode:
+            raise RuntimeError(f"Worker exited with code {proc.returncode}: {stderr.strip()}")
+        return stdout
+
+
 def sample_isolated(
     n: int,
     base_seed: int,
@@ -99,6 +147,7 @@ def sample_isolated(
     gen_path: Path = None,
     gen_code: str = None,
     timeout: int = 900,
+    workers: Workers = None,
 ) -> Tuple[List[str], List[int]]:
     """Generate n independent tasks by running generator source in a clean staged directory."""
     if gen_code is None:
@@ -125,17 +174,13 @@ def sample_isolated(
         )
         blocked_env = {"EMBED_BASE_URL", "EMBED_API_KEY", "EMBED_MODEL", "PYTHONPATH"}
         worker_env = {k: v for k, v in os.environ.items() if k not in blocked_env}
-        proc = subprocess.run(
-            [sys.executable, "-c", _WORKER_SCRIPT],
-            input=payload,
-            capture_output=True,
-            text=True,
-            cwd=str(stage),
-            env=worker_env,
-            timeout=timeout,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"Generator subprocess failed:\n{proc.stderr.strip()}")
+        cmd = [sys.executable, "-c", _WORKER_SCRIPT]
+        if workers is None:
+            # The audit CLI and its children share the supervisor's process group.
+            subprocess.run(cmd, input=payload, text=True, cwd=stage, env=worker_env,
+                           check=True, timeout=timeout, stdout=subprocess.DEVNULL)
+        else:
+            workers.run(cmd, payload, timeout=timeout, cwd=stage, env=worker_env)
         if not result_file.exists():
             raise RuntimeError("Generator subprocess did not write result file")
         data = json.loads(result_file.read_text(encoding="utf-8"))
@@ -154,6 +199,8 @@ def evaluate_once(
     alpha: float = 0.10,
     save_batch_path: Path = None,
     batch_meta: Dict[str, Any] = None,
+    *,
+    workers: Workers,
 ) -> Tuple[Dict[str, Any], List[str]]:
     t0 = time.time()
     x_synth, task_seeds = sample_isolated(
@@ -162,6 +209,7 @@ def evaluate_once(
         n=n_synth,
         base_seed=base_seed,
         max_workers=max_workers,
+        workers=workers,
     )
     # Persist paid batch BEFORE scoring so it is never lost if metrics/embeddings fail
     if save_batch_path is not None:
@@ -180,29 +228,18 @@ def evaluate_once(
             encoding="utf-8",
         )
 
-    suite = build_foundation_suite()
-    res = run_suite_permutation_test(
-        suite=suite,
-        x_synth=x_synth,
-        x_real=x_real,
-        x_ref=x_ref,
-        n_perms=n_perms,
-        seed=42,
-        alpha=alpha,
+    # Embedding I/O can also block beyond the experiment deadline.
+    payload = json.dumps({
+        "x_synth": x_synth, "x_real": x_real, "x_ref": x_ref,
+        "n_perms": n_perms, "seed": 42, "alpha": alpha,
+    })
+    report = json.loads(workers.run([sys.executable, __file__], payload))
+    report.update(
+        seed=base_seed,
+        elapsed_sec=round(time.time() - t0, 1),
+        passed_global=report["p_global"] >= alpha,
+        batch_file=str(save_batch_path) if save_batch_path else None,
     )
-    elapsed = round(time.time() - t0, 1)
-    report = {
-        "seed": base_seed,
-        "n_synth": res.n_synth,
-        "n_real": res.n_real,
-        "n_perms": res.n_perms,
-        "elapsed_sec": elapsed,
-        "p_global": res.p_global,
-        "min_p": res.min_p,
-        "passed_global": res.p_global >= alpha,
-        "batch_file": str(save_batch_path) if save_batch_path is not None else None,
-        "stats": res.stats,
-    }
     return report, x_synth
 
 
@@ -220,7 +257,9 @@ class EvalState:
         max_evals: int,
         max_attempts: int,
         alpha: float,
+        workers: Workers,
     ):
+        self.workers = workers
         self.gen_path = gen_path
         self.run_dir = run_dir
         self.run_id = run_id
@@ -293,6 +332,7 @@ class EvalState:
                     n_perms=self.n_perms,
                     max_workers=self.max_workers,
                     alpha=self.alpha,
+                    workers=self.workers,
                     save_batch_path=batch_path,
                     batch_meta={
                         "run_id": self.run_id,
@@ -442,7 +482,10 @@ def make_handler(state: EvalState):
                     )
                     return
                 code, payload = state.handle_eval()
-                self._send(code, payload)
+                try:
+                    self._send(code, payload)
+                except ConnectionError:
+                    pass  # The Researcher may have exited during evaluation.
             else:
                 self._send(404, {"error": "not found"})
 
@@ -450,3 +493,9 @@ def make_handler(state: EvalState):
             print(f"[eval_server] {fmt % args}", flush=True)
 
     return Handler
+
+
+if __name__ == "__main__":
+    params = json.load(sys.stdin)
+    result = run_suite_permutation_test(suite=build_foundation_suite(), **params)
+    print(json.dumps(asdict(result)))

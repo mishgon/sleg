@@ -81,6 +81,9 @@ Each invocation prints its directory under `data/runs/`.
 - `eval_log.jsonl`, `batches/`, `best_generator.py` and `best_metadata.json`
   record submissions, seeds and the selected candidate.
 - `private_test_report.json` and `final_synth_critic.json` follow public PASS.
+  A nonzero Researcher exit is recorded in `researcher_error.json`. Accepted
+  submissions finish before the runner checks for PASS, even on CLI failure.
+  A quota stop or deadline cancels active generation and scoring workers.
 
 Treat logs and generated data as private. Run offline tests with
 `python3 -m unittest discover -s scripts -p 'test_*.py'`.
