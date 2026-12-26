@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import grok
 import terra
@@ -110,9 +111,18 @@ def terminal(state):
         state.lock.release()
 
 
+def python_sources(work):
+    for directory, children, files in os.walk(work):
+        if ".requests" in children:
+            children.remove(".requests")
+        for name in files:
+            if name.endswith(".py"):
+                yield Path(directory) / name
+
+
 def snapshot(work, seen):
     """Save changed Python sources, including short-lived local experiments."""
-    for path in work.rglob("*.py"):
+    for path in python_sources(work):
         if path.is_symlink() or not path.is_file():
             continue
         try:
@@ -277,7 +287,7 @@ async def guarded(folder, args):
                     if not done:
                         budget.update(await read_usage(folder, provider))
                 reason = run.result()
-                await read_usage(folder, provider)
+                budget.update(await read_usage(folder, provider))
                 return reason
         finally:
             # Stop generation before draining an accepted eval on quota or timeout.

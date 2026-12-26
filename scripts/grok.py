@@ -67,7 +67,8 @@ async def usage():
         or data.get("partialFailure")
     ):
         raise RuntimeError("Expected a complete Grok Ultra weekly quota reading")
-    return {"week": data["usedPercent"], "paid_cents": data["payAsYouGo"]["usedCents"]}
+    payg = data.get("payAsYouGo") or {}
+    return {"week": data["usedPercent"], "paid_cents": payg.get("usedCents", 0)}
 
 
 async def generate(prompt):

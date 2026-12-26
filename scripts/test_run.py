@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -102,14 +103,61 @@ python3 -c 'from _local import request; request("fetch", "external")' 2>error &&
 grep -q 'Invalid local operation' error
 python3 eval.py
 """)
-        import numpy as np
-
-        with patch("local_tools.embed_texts", return_value=np.array([[0, 1]])):
+        worker = self.folder / "embed.py"
+        worker.write_text("print('[[0, 1]]')")
+        with patch("local_tools.EMBED_WORKER", worker):
             await self.check_scored(False)
         budget = json.loads((self.folder / "workspace/initial.json").read_text())
         self.assertEqual(budget["quota_percentage_points_left"], {"5h": 10, "week": 3})
         self.assertEqual(budget["attempts_left"], 2)
         self.assertGreater(budget["seconds_left"], 0)
+
+    async def test_local_embedding_deadline(self):
+        pid = self.folder / "pid"
+        worker = self.folder / "slow_embed.py"
+        worker.write_text(
+            f"import os, time, pathlib\npathlib.Path({str(pid)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(8)\n"
+        )
+        (self.folder / "codex").write_text(
+            "#!/bin/sh\nexec python3 -c 'from embed import embed_texts; embed_texts([str(1)])'\n"
+        )
+        start = time.monotonic()
+        with patch("local_tools.EMBED_WORKER", worker), self.assertRaises(TimeoutError):
+            await asyncio.wait_for(run.guarded(self.folder, self.args), 1)
+        self.assertLess(time.monotonic() - start, 4)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
+
+    def test_short_grok_run_checks_final_spend(self):
+        readings = [{"week": 5, "paid_cents": cents} for cents in (0, 2)]
+        with (
+            patch("sys.argv", ["run.py", "probe", "--backend", "grok"]),
+            patch.object(run, "DATA_DIR", self.folder),
+            patch.object(grok, "usage", side_effect=readings),
+            patch("run.experiment", return_value="probe complete"),
+            self.assertRaisesRegex(RuntimeError, "pay-as-you-go"),
+        ):
+            run.main()
+        (folder,) = (self.folder / "runs").iterdir()
+        self.assertIn("pay-as-you-go", json.loads((folder / "stop.json").read_text())["reason"])
+        log = (folder / "quota.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["usage"] for line in log], readings)
+
+    async def test_optional_grok_billing(self):
+        data = {"status": "ok", "plan": "Ultra", "period": "weekly", "usedPercent": 5}
+        for extra in ({}, {"payAsYouGo": None}, {"payAsYouGo": {}}):
+            with patch.object(grok, "invoke", return_value=data | extra):
+                self.assertEqual(await grok.usage(), {"week": 5, "paid_cents": 0})
+
+    def test_snapshot_skips_transport(self):
+        work = self.folder / "work"
+        for name in [".requests", "analysis"]:
+            (work / name).mkdir(parents=True)
+            (work / name / "test.py").write_text("pass")
+        seen = {}
+        run.snapshot(work, seen)
+        self.assertEqual(list(seen), [work / "analysis/test.py"])
 
     async def test_quota_refusal(self):
         terra.usage.return_value = {"5h": 80, "week": 4}

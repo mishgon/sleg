@@ -3,12 +3,33 @@
 import asyncio
 import fcntl
 import json
+import sys
 import time
 from contextlib import asynccontextmanager
 
-from eval_server import EvalState
+from eval_server import ROOT, EvalState
 
-from embed import embed_texts
+EMBED_WORKER = ROOT / "src/embed.py"
+
+
+async def local_embeddings(texts):
+    """Keep blocking embedding retries outside the event loop's thread pool."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        EMBED_WORKER,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await proc.communicate(json.dumps(texts).encode())
+        if proc.returncode:
+            raise RuntimeError(f"Embedding worker failed: {err.decode()[-500:]}")
+        return json.loads(out)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
 
 
 class Budget:
@@ -74,8 +95,7 @@ async def local_tools(work, state, budget, generate):
                 raise RuntimeError(result["error"])
             return result["text"]
         if op == "embed" and isinstance(value, list) and all(isinstance(t, str) for t in value):
-            vectors = await asyncio.to_thread(embed_texts, value)
-            return vectors.tolist()
+            return await local_embeddings(value)
         raise ValueError("Invalid local operation")
 
     async def respond(job, op, value):

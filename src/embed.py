@@ -12,6 +12,7 @@ Supports two backends via environment variables:
 import http.client
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -126,3 +127,7 @@ def embed_texts(texts: Sequence[str]) -> np.ndarray:
     if os.environ.get("EMBED_BASE_URL"):
         return _embed_openai_compat(texts)
     return _embed_local(texts)
+
+
+if __name__ == "__main__":
+    json.dump(embed_texts(json.load(sys.stdin)).tolist(), sys.stdout)
