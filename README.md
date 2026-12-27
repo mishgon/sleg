@@ -31,7 +31,7 @@ Each research run starts with 50 dev queries, the metric sources and a
 `generator.py` stub containing only the required function signature and
 `raise NotImplementedError`. Only the probe and audit use G₀.
 The evaluator stages only the candidate, client and dev queries. Each public
-submission compares 50 fresh samples with the same 25 hidden queries. Search
+submission compares 25 fresh samples with the same 25 hidden queries. Search
 ends on the first `p_global >= 0.10`, 20 scored submissions or 25 attempts
 including errors. A public PASS locks the source for one evaluation on 25
 private queries and 25 independent inspection samples. Both require remaining
@@ -81,13 +81,24 @@ scaling up. The two research commands below are alternatives.
 ```bash
 python3 scripts/audit_suite.py                  # no generator calls
 python3 scripts/run.py probe --backend grok     # one G0 sample
-python3 scripts/run.py audit --backend grok     # 50 G0 samples plus calibration
+python3 scripts/run.py audit --backend grok     # 25 G0 samples plus calibration
 ./scripts/run_agent.sh --backend grok
 ./scripts/run_agent.sh --backend codex
 ```
 
+To override the default generator, pass a fixed OpenRouter model ID to
+each command. The supervisor reads OPENROUTER_API_KEY from the environment
+or the repository .env file. OpenRouter usage is billed separately and
+is outside the CLI quota limits. Use a key with a spending limit.
+
+```bash
+source scripts/h200_proxy.sh
+python3 scripts/run.py probe --backend grok --openrouter-model vendor/model
+./scripts/run_agent.sh --backend grok --openrouter-model vendor/model
+```
+
 Each invocation starts a new budget. Defaults are two concurrent generation
-calls, 2700 seconds total, +3 percentage points weekly and, for Codex only,
+calls, 10800 seconds total, +3 percentage points weekly and, for Codex only,
 +10 points in the 5-hour window. Polling runs every 45 seconds. The supervisor
 stops on either threshold, 80% usage in a monitored window, a reported decrease,
 a failed read or a change in Grok pay-as-you-go spend. These limits are approximate.

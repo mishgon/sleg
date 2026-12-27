@@ -1,6 +1,7 @@
 """Offline integration tests. No subscription, API key or GPU required."""
 
 import asyncio
+import io
 import json
 import os
 import tempfile
@@ -23,6 +24,7 @@ class ExperimentTests(unittest.IsolatedAsyncioTestCase):
         self.args = Namespace(
             mode="agent",
             backend="codex",
+            openrouter_model=None,
             seconds=2700,
             workers=2,
             samples=3,
@@ -77,6 +79,24 @@ def generate_one(seed):
         self.assertEqual(json.loads((self.folder / "probe.json").read_text()), ["lo"] * 3)
         self.generate.assert_not_awaited()
 
+    async def test_retry_only_grok_startup_errors(self):
+        cmd = grok.COMMON
+        with (
+            patch.object(grok, "_invoke_once") as invoke,
+            patch.object(grok, "_next_start", 0),
+            patch("grok.asyncio.sleep"),
+        ):
+            invoke.side_effect = [
+                RuntimeError("background service exited during startup"),
+                {"ok": True},
+            ]
+            self.assertEqual(await grok.invoke(cmd), {"ok": True})
+            self.assertEqual(invoke.await_count, 2)
+            invoke.side_effect = RuntimeError("max turns reached")
+            with self.assertRaisesRegex(RuntimeError, "max turns"):
+                await grok.invoke(cmd)
+            self.assertEqual(invoke.await_count, 3)
+
     async def test_grok_generator(self):
         result = {
             "result": "sample",
@@ -89,6 +109,7 @@ def generate_one(seed):
             cmd, _ = cli.call_args.args
             self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "low")
             self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+            self.assertIn("Shell", cmd[cmd.index("--disallowed-tools") + 1].split(","))
             result["modelUsage"] = {"other": {}}
             with self.assertRaises(RuntimeError):
                 await grok.generate("test")
@@ -273,6 +294,24 @@ exec python3 eval.py
             with self.assertRaises(RuntimeError):
                 budget.update({"week": week, "paid_cents": cents})
 
+    async def test_openrouter_generator(self):
+        self.args.openrouter_model = "vendor/model"
+        self.args.mode = "probe"
+
+        def respond(request, timeout):
+            self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+            self.assertEqual(json.loads(request.data)["model"], "vendor/model")
+            return io.BytesIO(b'{"choices":[{"finish_reason":"stop","message":{"content":"sample"}}]}')
+
+        with (
+            patch.object(run.openrouter, "api_key", return_value="test-key"),
+            patch("urllib.request.urlopen", side_effect=respond) as send,
+        ):
+            await self.start()
+        self.assertEqual(send.call_count, self.args.samples)
+        self.assertEqual(json.loads((self.folder / "probe.json").read_text()), ["sample"] * 3)
+        self.generate.assert_not_awaited()
+
     async def test_grok_pair(self):
         self.args.backend = "grok"
         cli = self.folder / "grok"
@@ -319,7 +358,7 @@ python3 eval.py
             "stats": [],
             "batch_file": "test",
             "seed": 1,
-            "n_synth": 50,
+            "n_synth": 25,
             "n_real": 25,
             "elapsed_sec": 1,
         }
@@ -331,6 +370,9 @@ python3 eval.py
             reason = await self.start()
             self.assertEqual(reason, "public PASS" if passed else "submission budget exhausted")
             score.assert_called_once()
+            self.assertEqual(score.call_args.kwargs["n_synth"], 25)
+            if passed:
+                self.assertEqual(private.call_args.args[2], 25)
             self.assertEqual(private.call_count, int(passed))
             self.assertEqual(sample.call_count, int(passed))
             self.assertEqual((self.folder / "private_test_report.json").exists(), passed)

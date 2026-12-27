@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import grok
+import openrouter
 import terra
 from eval_server import (
     DATA_DIR,
@@ -35,10 +36,10 @@ The run stops on the first PASS or when any limit is reached.
 
 Implement generate_one(seed: int) -> str in generator.py. Return one independent
 synthetic user request from the same distribution as the real requests. Any algorithm
-is allowed. Model calls are optional and must use llm.call_llm(prompt) ({model}, {effort}).
+is allowed. Model calls are optional and must use llm.call_llm(prompt) ({generator}).
 No cross-call state. Internet access is disabled.
 The evaluator stages only generator.py, llm.py and x_dev.json with the Python
-standard library. Each submission compares 50 fresh tasks with 25 hidden tasks.
+standard library. Each submission compares 25 fresh tasks with 25 hidden tasks.
 A public PASS triggers one independent private evaluation.
 
 Stay inside this workspace. You may read dataset_spec.md, x_dev.json, eval.py,
@@ -142,7 +143,8 @@ async def research(state, args, budget, generate):
     seen = {}
     snapshot(work, seen)
     provider = PROVIDERS[args.backend]
-    prompt = PROMPT.format(**vars(args), **provider.CONFIG)
+    label = ", ".join(state.llm_config.values())
+    prompt = PROMPT.format(**vars(args), generator=label)
     cmd = provider.researcher_command(prompt)
     async with local_tools(work, state, budget, generate):
         try:
@@ -211,6 +213,12 @@ def confirm(state):
         raise RuntimeError(report["error"])
 
 
+def llm_config(args):
+    if args.openrouter_model:
+        return {"provider": "openrouter", "model": args.openrouter_model}
+    return {"provider": args.backend, **PROVIDERS[args.backend].CONFIG}
+
+
 async def experiment(folder, args, workers, budget, generate):
     if args.mode == "audit":
         async with process(
@@ -241,13 +249,13 @@ async def experiment(folder, args, workers, budget, generate):
         folder.name,
         tasks("dev"),
         tasks("test_public"),
-        n_synth=50,
+        n_synth=25,
         n_perms=1000,
         max_workers=args.workers,
         max_evals=args.submissions,
         max_attempts=args.attempts,
         alpha=0.10,
-        llm_config=PROVIDERS[args.backend].CONFIG,
+        llm_config=llm_config(args),
         workers=workers,
     )
     reason = await research(state, args, budget, generate)
@@ -269,6 +277,9 @@ async def read_usage(folder, provider):
 async def guarded(folder, args):
     deadline = time.monotonic() + args.seconds
     provider = PROVIDERS[args.backend]
+    generate_fn = (
+        openrouter.generator(args.openrouter_model) if args.openrouter_model else provider.generate
+    )
     initial = await read_usage(folder, provider)
     budget = Budget(deadline, initial, args.hours_pp, args.week_pp)
     print(f"Usage {initial}, stop at {budget.limits}", flush=True)
@@ -279,7 +290,7 @@ async def guarded(folder, args):
         run = None
         try:
             async with service(
-                path, args.workers, folder / "generation.jsonl", provider.generate
+                path, args.workers, folder / "generation.jsonl", generate_fn
             ) as generate:
                 run = asyncio.create_task(experiment(folder, args, workers, budget, generate))
                 while not run.done():
@@ -309,18 +320,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["probe", "audit", "agent"])
     parser.add_argument("--backend", choices=PROVIDERS, default="codex")
+    parser.add_argument("--openrouter-model", type=str.strip,
+                        help="Use this fixed OpenRouter model for all generation calls")
     for name, default in [
         ("workers", 2),
         ("samples", 1),
         ("submissions", 20),
         ("attempts", 25),
-        ("seconds", 2700),
+        ("seconds", 10800),
         ("hours-pp", 10),
         ("week-pp", 3),
     ]:
         parser.add_argument("--" + name, type=int, default=default)
     args = parser.parse_args()
-    if any(v <= 0 for k, v in vars(args).items() if k not in ("mode", "backend")):
+    if args.openrouter_model == "":
+        parser.error("Specify an OpenRouter model ID")
+    if any(v <= 0 for v in vars(args).values() if isinstance(v, int)):
         parser.error("All budgets and counts must be positive")
     provider = PROVIDERS[args.backend]
     folder = DATA_DIR / "runs" / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -328,7 +343,7 @@ def main():
     print(folder, flush=True)
     write(
         folder / "run_config.json",
-        dict(**vars(args), researcher=provider.RESEARCHER, llm_config=provider.CONFIG),
+        dict(**vars(args), researcher=provider.RESEARCHER, llm_config=llm_config(args)),
     )
     try:
         reason = asyncio.run(supervise(folder, args))
