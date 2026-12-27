@@ -7,14 +7,15 @@ import os
 import tempfile
 import time
 import unittest
-from urllib.error import HTTPError, URLError
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
+import codex
 import grok
 import run
-import terra
+import vllm_backend
 
 
 class ExperimentTests(unittest.IsolatedAsyncioTestCase):
@@ -25,7 +26,6 @@ class ExperimentTests(unittest.IsolatedAsyncioTestCase):
         self.args = Namespace(
             mode="agent",
             backend="codex",
-            openrouter_model=None,
             seconds=2700,
             workers=2,
             samples=3,
@@ -34,8 +34,8 @@ class ExperimentTests(unittest.IsolatedAsyncioTestCase):
             hours_pp=10,
             week_pp=3,
         )
-        self.enterContext(patch.object(terra, "usage", return_value={"5h": 10, "week": 5}))
-        self.generate = self.enterContext(patch.object(terra, "generate", return_value="a task"))
+        self.enterContext(patch.object(codex, "usage", return_value={"5h": 10, "week": 5}))
+        self.generate = self.enterContext(patch.object(vllm_backend, "generate", return_value="a task"))
         # Exercise the real workspace, local tools, evaluator and process supervisor.
         cli = self.folder / "codex"
         cli.write_text("""#!/bin/sh
@@ -62,6 +62,7 @@ sleep 60
         self.assertEqual(await self.start(), "probe complete")
         self.assertEqual(self.generate.await_count, 3)
         self.assertEqual(json.loads((self.folder / "probe.json").read_text()), ["a task"] * 3)
+        codex.usage.assert_not_awaited()
 
     async def test_worker_has_no_host_network(self):
         self.args.mode = "probe"
@@ -80,46 +81,74 @@ def generate_one(seed):
         self.assertEqual(json.loads((self.folder / "probe.json").read_text()), ["lo"] * 3)
         self.generate.assert_not_awaited()
 
-    async def test_retry_only_grok_startup_errors(self):
-        cmd = grok.COMMON
-        with (
-            patch.object(grok, "_invoke_once") as invoke,
-            patch.object(grok, "_next_start", 0),
-            patch("grok.asyncio.sleep"),
-        ):
-            invoke.side_effect = [
-                RuntimeError("background service exited during startup"),
-                {"ok": True},
-            ]
-            self.assertEqual(await grok.invoke(cmd), {"ok": True})
-            self.assertEqual(invoke.await_count, 2)
-            invoke.side_effect = RuntimeError("max turns reached")
-            with self.assertRaisesRegex(RuntimeError, "max turns"):
-                await grok.invoke(cmd)
-            self.assertEqual(invoke.await_count, 3)
+    async def test_vllm_pretrained_and_instruct_endpoints(self):
+        seen = []
 
-    async def test_grok_generator(self):
-        result = {
-            "result": "sample",
-            "stopReason": "end_turn",
-            "is_error": False,
-            "modelUsage": {"grok-4.7": {}},
-        }
-        with patch.object(grok, "invoke", return_value=result) as cli:
-            self.assertEqual(await grok.generate("test"), "sample")
-            cmd, _ = cli.call_args.args
-            self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "low")
-            self.assertEqual(cmd[cmd.index("--tools") + 1], "")
-            self.assertIn("Shell", cmd[cmd.index("--disallowed-tools") + 1].split(","))
-            result["modelUsage"] = {"other": {}}
-            with self.assertRaises(RuntimeError):
-                await grok.generate("test")
+        def fake_urlopen(request, timeout):
+            body = json.loads(request.data.decode("utf-8"))
+            seen.append((request.full_url, body))
+            if request.full_url.endswith("/chat/completions"):
+                return io.BytesIO(
+                    json.dumps({"choices": [{"message": {"content": " chat reply "}}]}).encode()
+                )
+            return io.BytesIO(json.dumps({"choices": [{"text": " raw continuation "}]}).encode())
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            raw = vllm_backend.complete(
+                {
+                    "kind": "pretrained",
+                    "prompt": "Example 1:\n",
+                    "temperature": 1.1,
+                    "top_p": 0.95,
+                    "max_tokens": 128,
+                    "stop": ["\n---"],
+                    "seed": 7,
+                }
+            )
+            chat = vllm_backend.complete(
+                {
+                    "kind": "instruct",
+                    "prompt": "Write one query",
+                    "system_prompt": "Be concise",
+                    "temperature": 0.8,
+                    "max_tokens": 256,
+                    "seed": 9,
+                }
+            )
+
+        self.assertEqual(raw, "raw continuation")
+        self.assertEqual(chat, "chat reply")
+        self.assertTrue(seen[0][0].endswith("/completions"))
+        self.assertEqual(seen[0][1]["model"], "google/gemma-4-31B")
+        self.assertEqual(seen[0][1]["stop"], ["\n---"])
+        self.assertEqual(seen[0][1]["seed"], 7)
+        self.assertTrue(seen[1][0].endswith("/chat/completions"))
+        self.assertEqual(seen[1][1]["model"], "google/gemma-4-31B-it")
+        self.assertEqual(seen[1][1]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(seen[1][1]["messages"][0], {"role": "system", "content": "Be concise"})
+
+    async def test_vllm_retries_and_fail_fast_4xx(self):
+        with patch.object(vllm_backend, "complete") as send, patch("asyncio.sleep") as wait:
+            send.side_effect = [HTTPError("", 503, "", {}, io.BytesIO()), URLError("reset"), "ok"]
+            self.assertEqual(
+                await vllm_backend.generate({"kind": "pretrained", "prompt": "hi"}), "ok"
+            )
+            self.assertEqual(wait.await_count, 2)
+            send.side_effect = HTTPError("", 400, "", {}, io.BytesIO(b"bad prompt"))
+            with self.assertRaisesRegex(RuntimeError, r"vLLM HTTP 400: bad prompt"):
+                await vllm_backend.generate({"kind": "instruct", "prompt": "hi"})
+            self.assertEqual(send.call_count, 4)
+            send.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                await vllm_backend.generate({"kind": "instruct", "prompt": "hi"})
+            self.assertEqual(send.call_count, 7)
 
     async def test_local_tools_and_budget(self):
         cli = self.folder / "codex"
         cli.write_text("""#!/bin/sh
 set -eu
 python3 budget.py > initial.json
+python3 -c 'from llm import call_pretrained_llm, call_instruct_llm; assert call_pretrained_llm("p", stop=["---"]) == "a task"; assert call_instruct_llm("q", system_prompt="s") == "a task"'
 python3 -c 'from embed import embed_texts; assert embed_texts(["test"]).shape==(1,2)'
 python3 -c 'from _local import request; request("fetch", "external")' 2>error && exit 1
 grep -q 'Invalid local operation' error
@@ -133,6 +162,8 @@ python3 eval.py
         self.assertEqual(budget["quota_percentage_points_left"], {"5h": 10, "week": 3})
         self.assertEqual(budget["attempts_left"], 2)
         self.assertGreater(budget["seconds_left"], 0)
+        kinds = [call.args[0]["kind"] for call in self.generate.await_args_list]
+        self.assertEqual(kinds, ["pretrained", "instruct"])
 
     async def test_local_embedding_deadline(self):
         pid = self.folder / "pid"
@@ -154,10 +185,10 @@ python3 eval.py
     def test_short_grok_run_checks_final_spend(self):
         readings = [{"week": 5, "paid_cents": cents} for cents in (0, 2)]
         with (
-            patch("sys.argv", ["run.py", "probe", "--backend", "grok"]),
+            patch("sys.argv", ["run.py", "agent", "--backend", "grok"]),
             patch.object(run, "DATA_DIR", self.folder),
             patch.object(grok, "usage", side_effect=readings),
-            patch("run.experiment", return_value="probe complete"),
+            patch("run.experiment", return_value="Researcher exited"),
             self.assertRaisesRegex(RuntimeError, "pay-as-you-go"),
         ):
             run.main()
@@ -167,17 +198,16 @@ python3 eval.py
         self.assertEqual([json.loads(line)["usage"] for line in log], readings)
 
     async def test_quota_refusal(self):
-        terra.usage.return_value = {"5h": 80, "week": 4}
+        codex.usage.return_value = {"5h": 80, "week": 4}
         with self.assertRaisesRegex(RuntimeError, "quota threshold"):
             await self.start()
         self.assertFalse((self.folder / "workspace").exists())
 
     async def test_stop_active_generation(self):
-        self.args.mode = "probe"
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
-        async def slow(prompt):
+        async def slow(req):
             started.set()
             try:
                 await asyncio.sleep(60)
@@ -187,8 +217,11 @@ python3 eval.py
         async def usage():
             return {"5h": 10, "week": 8} if started.is_set() else {"5h": 10, "week": 5}
 
+        (self.folder / "codex").write_text(
+            "#!/bin/sh\nexec python3 -c 'from llm import call_pretrained_llm; call_pretrained_llm(\"hi\")'\n"
+        )
         self.generate.side_effect = slow
-        terra.usage.side_effect = usage
+        codex.usage.side_effect = usage
         with (
             patch.object(run, "POLL_SECONDS", 0.05),
             self.assertRaisesRegex(RuntimeError, "quota threshold"),
@@ -196,7 +229,7 @@ python3 eval.py
             await self.start()
         self.assertTrue(cancelled.is_set())
 
-    async def test_deadline_reaps_probe_without_terra(self):
+    async def test_deadline_reaps_probe_without_vllm(self):
         self.args.mode = "probe"
         original = run.sample_isolated
 
@@ -224,7 +257,7 @@ exec python3 eval.py
             patch.object(run, "POLL_SECONDS", 0.1),
             self.assertRaisesRegex(RuntimeError, "quota threshold"),
         ):
-            terra.usage.side_effect = lambda: (
+            codex.usage.side_effect = lambda: (
                 {"5h": 10, "week": 8} if worker.called else {"5h": 10, "week": 5}
             )
             await self.start()
@@ -236,24 +269,26 @@ exec python3 eval.py
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
-        async def generate(prompt):
-            if prompt == "first":
+        async def generate(req):
+            if req["prompt"] == "first":
                 started.set()
                 try:
                     await asyncio.sleep(60)
                 finally:
                     cancelled.set()
-            return prompt
+            return req["prompt"]
 
         async def connect(prompt):
             reader, writer = await asyncio.open_unix_connection(path)
-            data = prompt.encode()
+            data = json.dumps({"kind": "pretrained", "prompt": prompt}).encode("utf-8")
             writer.write(len(data).to_bytes(4, "big") + data)
             await writer.drain()
             return reader, writer
 
         self.generate.side_effect = generate
-        async with asyncio.timeout(3), run.service(path, 1, self.folder / "calls", terra.generate):
+        async with asyncio.timeout(3), run.service(
+            path, 1, self.folder / "calls", vllm_backend.generate
+        ):
             _, first = await connect("first")
             await started.wait()
             _, second = await connect("queued")
@@ -266,7 +301,9 @@ exec python3 eval.py
             self.assertEqual(json.loads(await reader.read()), {"text": "last"})
             last.close()
             await last.wait_closed()
-        self.assertEqual([c.args[0] for c in self.generate.await_args_list], ["first", "last"])
+        self.assertEqual(
+            [c.args[0]["prompt"] for c in self.generate.await_args_list], ["first", "last"]
+        )
 
     def test_windows(self):
         for hours, week in [(20, 5), (10, 8), (9, 5), (10, 0)]:
@@ -280,55 +317,18 @@ exec python3 eval.py
             with self.assertRaises(RuntimeError):
                 budget.update({"week": week, "paid_cents": cents})
 
-    async def test_openrouter_retries(self):
-        with patch.object(run.openrouter, "api_key", return_value="secret"):
-            generate = run.openrouter.generator("vendor/model")
-        with patch.object(run.openrouter, "complete") as send, patch("asyncio.sleep") as wait:
-            send.side_effect = [HTTPError("", 429, "", {}, io.BytesIO()), URLError("reset"), "ok"]
-            self.assertEqual(await generate("test"), "ok")
-            self.assertEqual(wait.await_count, 2)
-            send.side_effect = HTTPError("", 403, "", {}, io.BytesIO(b"denied secret"))
-            with self.assertRaisesRegex(RuntimeError, r"403: denied \[redacted\]"):
-                await generate("test")
-            self.assertEqual(send.call_count, 4)
-            send.side_effect = TimeoutError()
-            with self.assertRaises(TimeoutError):
-                await generate("test")
-            self.assertEqual(send.call_count, 7)
-
-    async def test_openrouter_generator(self):
-        self.args.openrouter_model = "vendor/model"
-        self.args.mode = "probe"
-
-        def respond(request, timeout):
-            self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
-            self.assertEqual(json.loads(request.data)["model"], "vendor/model")
-            return io.BytesIO(b'{"choices":[{"finish_reason":"stop","message":{"content":"sample"}}]}')
-
-        with (
-            patch.object(run.openrouter, "api_key", return_value="test-key"),
-            patch("urllib.request.urlopen", side_effect=respond) as send,
-        ):
-            await self.start()
-        self.assertEqual(send.call_count, self.args.samples)
-        self.assertEqual(json.loads((self.folder / "probe.json").read_text()), ["sample"] * 3)
-        self.generate.assert_not_awaited()
-
-    async def test_grok_pair(self):
+    async def test_grok_researcher_uses_local_vllm(self):
         self.args.backend = "grok"
         cli = self.folder / "grok"
         cli.write_text("""#!/bin/sh
 set -eu
 printf '%s\\n' "$@" > flags
 python3 budget.py > budget.json
-python3 -c 'from llm import call_llm; assert call_llm("test") == "ok"'
+python3 -c 'from llm import call_instruct_llm; assert call_instruct_llm("test") == "a task"'
 python3 eval.py
 """)
         cli.chmod(0o700)
-        with (
-            patch.object(grok, "usage", return_value={"week": 2.2, "paid_cents": 0}),
-            patch.object(grok, "generate", return_value="ok") as generate,
-        ):
+        with patch.object(grok, "usage", return_value={"week": 2.2, "paid_cents": 0}):
             await self.check_scored(False)
         work = self.folder / "workspace"
         flags = (work / "flags").read_text()
@@ -336,15 +336,13 @@ python3 eval.py
         self.assertIn("xhigh", flags)
         self.assertIn("CreateGoal", flags)
         self.assertIn("UpdateGoal", flags)
-        self.assertIn("strict", flags)
-        self.assertIn("grok-4.7", flags)
-        self.assertNotIn("Terra", flags)
+        self.assertIn("google/gemma-4-31B", flags)
+        self.assertIn("google/gemma-4-31B-it", flags)
         budget = json.loads((work / "budget.json").read_text())
         self.assertEqual(budget["quota_percentage_points_left"], {"week": 3})
         self.assertEqual(budget["submissions_left"], 1)
-        generate.assert_awaited_once_with("test")
-        self.generate.assert_not_awaited()
-        terra.usage.assert_not_awaited()
+        self.generate.assert_awaited_once()
+        codex.usage.assert_not_awaited()
 
     async def test_attempt_limit(self):
         with patch("eval_server.evaluate_once", side_effect=RuntimeError("test")) as score:

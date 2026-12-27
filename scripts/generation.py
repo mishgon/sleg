@@ -1,4 +1,4 @@
-"""Share one generation pool between the Researcher and staged workers."""
+"""Share one local vLLM generation pool between the Researcher and staged workers."""
 
 import asyncio
 import json
@@ -8,18 +8,23 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def service(path, workers, log, generate):
-    """Share concurrency and usage accounting across local and scored generation."""
+    """Share concurrency and timing/usage logs across local and scored generation."""
     slots = asyncio.Semaphore(workers)
     active = set()
 
-    async def generate_limited(prompt, disconnected=lambda: False):
+    async def generate_limited(req, disconnected=lambda: False):
         async with slots:
             if disconnected():
                 return
             started = time.monotonic()
-            record = {"timestamp": time.time(), "input_chars": len(prompt)}
+            prompt = req.get("prompt", "") if isinstance(req, dict) else ""
+            record = {
+                "timestamp": time.time(),
+                "kind": req.get("kind") if isinstance(req, dict) else None,
+                "input_chars": len(prompt) if isinstance(prompt, str) else 0,
+            }
             try:
-                answer = await asyncio.wait_for(generate(prompt), 120)
+                answer = await asyncio.wait_for(generate(req), 120)
                 reply = {"text": answer}
                 record["output_chars"] = len(answer)
             except asyncio.CancelledError:
@@ -34,8 +39,8 @@ async def service(path, workers, log, generate):
                     print(json.dumps(record), file=f)
             return reply
 
-    async def respond(reader, writer, prompt):
-        reply = await generate_limited(prompt, reader.at_eof)
+    async def respond(reader, writer, req):
+        reply = await generate_limited(req, reader.at_eof)
         if reply is None:
             return
         writer.write(json.dumps(reply).encode())
@@ -45,10 +50,10 @@ async def service(path, workers, log, generate):
         task = asyncio.current_task()
         active.add(task)
         try:
-            # One length-prefixed request. EOF now signals a disconnected caller.
+            # One length-prefixed JSON request. EOF now signals a disconnected caller.
             size = int.from_bytes(await reader.readexactly(4), "big")
-            prompt = (await reader.readexactly(size)).decode()
-            reply = asyncio.create_task(respond(reader, writer, prompt))
+            req = json.loads((await reader.readexactly(size)).decode("utf-8"))
+            reply = asyncio.create_task(respond(reader, writer, req))
             disconnect = asyncio.create_task(reader.read(1))
             try:
                 await asyncio.wait([reply, disconnect], return_when=asyncio.FIRST_COMPLETED)
@@ -58,7 +63,7 @@ async def service(path, workers, log, generate):
                 reply.cancel()
                 disconnect.cancel()
                 await asyncio.gather(reply, disconnect, return_exceptions=True)
-        except (OSError, asyncio.IncompleteReadError, UnicodeDecodeError):
+        except (OSError, asyncio.IncompleteReadError, UnicodeDecodeError, ValueError):
             pass  # The client may exit before sending or reading a full frame.
         finally:
             writer.close()

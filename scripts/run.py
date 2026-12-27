@@ -1,4 +1,4 @@
-"""Run the DRACO experiment under one subscription budget."""
+"""Run the DRACO experiment with local vLLM generation (pretrained + instruct)."""
 
 import argparse
 import asyncio
@@ -13,9 +13,9 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import codex
 import grok
-import openrouter
-import terra
+import vllm_backend
 from eval_server import (
     DATA_DIR,
     ROOT,
@@ -28,7 +28,7 @@ from generation import service
 from local_tools import Budget, local_tools
 
 POLL_SECONDS = 45
-PROVIDERS = {"codex": terra, "grok": grok}
+PROVIDERS = {"codex": codex, "grok": grok}
 PROMPT = """# Research hypothesis
 
 Pretrained language models may already know enough to generate a wide variety of
@@ -41,10 +41,15 @@ hypothesis on DRACO (`./dataset_spec.md`). Develop a method that produces new us
 requests matching the distribution of real requests across independent draws.
 Your goal is to pass the public test (`p_global >= 0.10`).
 
-You have 50 real requests in D = X_dev (`./x_dev.json`) and access to a fixed
-pretrained model ({generator}) through `llm.call_llm(prompt)`. You may use any
-algorithm and make zero, one or multiple model calls per request. All generation
-model calls must use this function.
+You have 50 real requests in D = X_dev (`./x_dev.json`) and local access to two
+fixed models from `./llm.py`:
+- `llm.call_pretrained_llm(prompt, *, temperature=1.0, top_p=1.0, max_tokens=512, stop=None, seed=None)`
+  — raw pretrained base model (`{pretrained_model}`, `/v1/completions`, no chat template).
+- `llm.call_instruct_llm(prompt, *, system_prompt=None, temperature=1.0, top_p=1.0, max_tokens=1024, seed=None)`
+  — instruction-tuned sibling (`{instruct_model}`, `/v1/chat/completions`).
+
+You may use any algorithm and make zero, one, or multiple calls to either or both
+functions per request. All generation model calls must go through `./llm.py`.
 
 ## Statistical Test (Conditional Joint Permutation Test)
 Submit with `python3 eval.py`. Each submission compares 25 fresh synthetic requests
@@ -95,10 +100,10 @@ among statistics:
 
 ## Budgets & Stopping Rules (Supervisor-Enforced)
 - Max {submissions} scored public submissions and {attempts} total attempts (including errors).
-- Shared wall-clock time ({seconds}s) and concurrency ({workers} workers) apply across both
-  local `llm.call_llm()` calls and scored evaluations, alongside monitored CLI subscription
-  quota limits (OpenRouter calls, if configured, are billed separately). Run `python3 budget.py`
-  anytime to check remaining time, submissions, attempts, and quota.
+- Shared wall-clock time ({seconds}s) and local vLLM concurrency ({workers} workers) apply
+  across both local `llm.py` calls and scored evaluations. Your Researcher CLI subscription
+  quota is also monitored (local vLLM generation uses no subscription quota). Run
+  `python3 budget.py` anytime to check remaining time, submissions, attempts, and quota.
 - Search ends on the first public PASS or when a limit is reached. Private
   confirmation and inspection samples use the remaining time and quota.
 """
@@ -199,8 +204,7 @@ async def research(state, args, budget, generate):
     seen = {}
     snapshot(work, seen)
     provider = PROVIDERS[args.backend]
-    label = ", ".join(state.llm_config.values())
-    prompt = PROMPT.format(**vars(args), generator=label)
+    prompt = PROMPT.format(**vars(args), **state.llm_config)
     cmd = provider.researcher_command(prompt)
     async with local_tools(work, state, budget, generate):
         try:
@@ -269,12 +273,6 @@ def confirm(state):
         raise RuntimeError(report["error"])
 
 
-def llm_config(args):
-    if args.openrouter_model:
-        return {"provider": "openrouter", "model": args.openrouter_model}
-    return {"provider": args.backend, **PROVIDERS[args.backend].CONFIG}
-
-
 async def experiment(folder, args, workers, budget, generate):
     if args.mode == "audit":
         async with process(
@@ -311,7 +309,7 @@ async def experiment(folder, args, workers, budget, generate):
         max_evals=args.submissions,
         max_attempts=args.attempts,
         alpha=0.10,
-        llm_config=llm_config(args),
+        llm_config=vllm_backend.config(),
         workers=workers,
     )
     reason = await research(state, args, budget, generate)
@@ -333,12 +331,12 @@ async def read_usage(folder, provider):
 async def guarded(folder, args):
     deadline = time.monotonic() + args.seconds
     provider = PROVIDERS[args.backend]
-    generate_fn = (
-        openrouter.generator(args.openrouter_model) if args.openrouter_model else provider.generate
-    )
-    initial = await read_usage(folder, provider)
-    budget = Budget(deadline, initial, args.hours_pp, args.week_pp)
-    print(f"Usage {initial}, stop at {budget.limits}", flush=True)
+    monitor_quota = args.mode == "agent"
+    budget = None
+    if monitor_quota:
+        initial = await read_usage(folder, provider)
+        budget = Budget(deadline, initial, args.hours_pp, args.week_pp)
+        print(f"Usage {initial}, stop at {budget.limits}", flush=True)
     with tempfile.TemporaryDirectory(prefix="sleg_") as tmp:
         path = os.path.join(tmp, "generator.sock")
         os.environ["SLEG_SOCKET"] = path
@@ -346,15 +344,16 @@ async def guarded(folder, args):
         run = None
         try:
             async with service(
-                path, args.workers, folder / "generation.jsonl", generate_fn
+                path, args.workers, folder / "generation.jsonl", vllm_backend.generate
             ) as generate:
                 run = asyncio.create_task(experiment(folder, args, workers, budget, generate))
                 while not run.done():
                     done, _ = await asyncio.wait([run], timeout=POLL_SECONDS)
-                    if not done:
+                    if not done and monitor_quota:
                         budget.update(await read_usage(folder, provider))
                 reason = run.result()
-                budget.update(await read_usage(folder, provider))
+                if monitor_quota:
+                    budget.update(await read_usage(folder, provider))
                 return reason
         finally:
             # Stop generation before draining an accepted eval on quota or timeout.
@@ -376,10 +375,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["probe", "audit", "agent"])
     parser.add_argument("--backend", choices=PROVIDERS, default="codex")
-    parser.add_argument("--openrouter-model", type=str.strip,
-                        help="Use this fixed OpenRouter model for all generation calls")
     for name, default in [
-        ("workers", 2),
+        ("workers", 8),
         ("samples", 1),
         ("submissions", 20),
         ("attempts", 25),
@@ -389,8 +386,6 @@ def main():
     ]:
         parser.add_argument("--" + name, type=int, default=default)
     args = parser.parse_args()
-    if args.openrouter_model == "":
-        parser.error("Specify an OpenRouter model ID")
     if any(v <= 0 for v in vars(args).values() if isinstance(v, int)):
         parser.error("All budgets and counts must be positive")
     provider = PROVIDERS[args.backend]
@@ -399,7 +394,7 @@ def main():
     print(folder, flush=True)
     write(
         folder / "run_config.json",
-        dict(**vars(args), researcher=provider.RESEARCHER, llm_config=llm_config(args)),
+        dict(**vars(args), researcher=provider.RESEARCHER, llm_config=vllm_backend.config()),
     )
     try:
         reason = asyncio.run(supervise(folder, args))
