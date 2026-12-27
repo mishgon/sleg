@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 import unittest
+from urllib.error import HTTPError, URLError
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
@@ -293,6 +294,22 @@ exec python3 eval.py
             budget = run.Budget(100, {"week": 2.2, "paid_cents": 0}, 10, 3)
             with self.assertRaises(RuntimeError):
                 budget.update({"week": week, "paid_cents": cents})
+
+    async def test_openrouter_retries(self):
+        with patch.object(run.openrouter, "api_key", return_value="secret"):
+            generate = run.openrouter.generator("vendor/model")
+        with patch.object(run.openrouter, "complete") as send, patch("asyncio.sleep") as wait:
+            send.side_effect = [HTTPError("", 429, "", {}, io.BytesIO()), URLError("reset"), "ok"]
+            self.assertEqual(await generate("test"), "ok")
+            self.assertEqual(wait.await_count, 2)
+            send.side_effect = HTTPError("", 403, "", {}, io.BytesIO(b"denied secret"))
+            with self.assertRaisesRegex(RuntimeError, r"403: denied \[redacted\]"):
+                await generate("test")
+            self.assertEqual(send.call_count, 4)
+            send.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                await generate("test")
+            self.assertEqual(send.call_count, 7)
 
     async def test_openrouter_generator(self):
         self.args.openrouter_model = "vendor/model"

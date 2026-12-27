@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -15,7 +16,7 @@ def api_key():
     if path.exists():
         for line in path.read_text().splitlines():
             name, _, value = line.partition("=")
-            if name.strip() == "OPENROUTER_API_KEY":
+            if name.strip().removeprefix("export ").strip() == "OPENROUTER_API_KEY":
                 key = value.strip().strip("\"'")
                 if key:
                     return key
@@ -32,7 +33,8 @@ def complete(prompt, model, key):
         headers={"Content-Type": "application/json"},
     )
     request.add_unredirected_header("Authorization", f"Bearer {key}")
-    with urllib.request.urlopen(request, timeout=100) as response:
+    # Leave room for three attempts within the service's 120-second deadline.
+    with urllib.request.urlopen(request, timeout=35) as response:
         result = json.load(response)
     choices = result.get("choices")
     if not choices or choices[0].get("finish_reason") != "stop":
@@ -47,6 +49,17 @@ def generator(model):
     key = api_key()
 
     async def generate(prompt):
-        return await asyncio.to_thread(complete, prompt, model, key)
+        for attempt in range(3):
+            try:
+                return await asyncio.to_thread(complete, prompt, model, key)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if attempt == 2 or (exc.code < 500 and exc.code not in (408, 429)):
+                        body = exc.read(2048).decode(errors="replace").replace(key, "[redacted]")
+                        raise RuntimeError(f"OpenRouter HTTP {exc.code}: {body[:300]}") from exc
+            except (urllib.error.URLError, TimeoutError):
+                if attempt == 2:
+                    raise
+            await asyncio.sleep(2**attempt)
 
     return generate
