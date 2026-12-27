@@ -1,6 +1,21 @@
 # Synthetic Task Distribution Matching (Phase 1)
 
-Minimal, isolated-evaluator framework for autonomously designing a synthetic agentic task generator (`workspace/generator.py`) so its outputs are statistically indistinguishable from held-out real tasks (`X_test_public` / `X_test_private`), conditioned on `X_dev`.
+## Research hypothesis
+
+Pretrained language models may already know enough to generate a wide variety of
+realistic agentic tasks. Given a small sample of real tasks, an autonomous researcher
+may be able to develop a program that draws on this knowledge and calibrates the
+distribution of generated tasks to match the target distribution.
+
+We study this question on DRACO. The Researcher sees 50 real user requests and
+chooses how to generate new ones. The challenge is to match the distribution
+across many independent requests. A single convincing example tells us little
+about how often the generator repeats a topic or misses a type of request.
+
+We compare generated requests with held-out examples using six statistics.
+The public test guides the search. A separate private test checks the selected
+program once. Passing these tests alone cannot establish that the distributions
+are identical or explain which model capabilities the program used.
 
 ## Architecture
 
@@ -23,9 +38,11 @@ scoring, private confirmation and the inspection sample.
 | `grok` | Grok 4.7 xhigh with `/goal` | Grok 4.7 low | Ultra weekly |
 
 Any algorithm satisfying the independent `generate_one(seed: int) -> str`
-contract is allowed. Model calls are optional. Use `llm.call_llm(prompt)`
-for the selected generator. Neither the candidate nor the Researcher selects
-a different model at runtime.
+contract is allowed. Each request may use zero, one or multiple calls to
+`llm.call_llm(prompt)`. The generation model is fixed before the run.
+The Researcher can run local experiments and create helper scripts, data files
+and notes. The final method must fit in `generator.py` and keep no state
+between calls.
 
 Each research run starts with 50 dev queries, the metric sources and a
 `generator.py` stub containing only the required function signature and

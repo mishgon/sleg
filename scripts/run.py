@@ -29,24 +29,32 @@ from local_tools import Budget, local_tools
 
 POLL_SECONDS = 45
 PROVIDERS = {"codex": terra, "grok": grok}
-PROMPT = """# Objective & Theoretical Grounding
+PROMPT = """# Research hypothesis
 
-Your task is to design a stateless synthetic task generator in `./generator.py` for the
-DRACO benchmark (`./dataset_spec.md`).
+Pretrained language models may already know enough to generate a wide variety of
+realistic agentic tasks. Given a small sample of real tasks, an autonomous researcher
+may be able to develop a program that draws on this knowledge and calibrates the
+distribution of generated tasks to match the target distribution.
 
-Let P be the true distribution of real DRACO user queries, and let D = X_dev (`./x_dev.json`,
-50 real queries) be your visible development set. Your goal is to implement
-`generate_one(seed: int) -> str` inducing a distribution P_hat such that fresh i.i.d. draws
-S = (S_1, ..., S_25) ~ P_hat^25 are statistically indistinguishable from held-out real
-queries R = (R_1, ..., R_25) ~ P^25, conditioned on D.
+You are studying synthetic data generation and user simulation. Investigate this
+hypothesis on DRACO (`./dataset_spec.md`). Develop a method that produces new user
+requests matching the distribution of real requests across independent draws.
+Your goal is to pass the public test (`p_global >= 0.10`).
+
+You have 50 real requests in D = X_dev (`./x_dev.json`) and access to a fixed
+pretrained model ({generator}) through `llm.call_llm(prompt)`. You may use any
+algorithm and make zero, one or multiple model calls per request. All generation
+model calls must use this function.
 
 ## Statistical Test (Conditional Joint Permutation Test)
-Each submission (`python3 eval.py`) tests the null hypothesis of conditional exchangeability:
+Submit with `python3 eval.py`. Each submission compares 25 fresh synthetic requests
+S with 25 hidden real requests R. Under the idealized null, both samples consist of
+independent draws from the same distribution P conditional on D:
     H_0: (S_1, ..., S_25, R_1, ..., R_25) | D  ~  P^50.
 
-Conditioning on D allows reference-dependent statistics (such as similarity to X_dev) while
-keeping S ∪ R strictly exchangeable under H_0. This yields exact finite-sample Type-I error
-control (P_{{H_0}}(p_global <= alpha) <= alpha) with no parametric assumptions, even at n = 25.
+The test holds D fixed so statistics can measure similarity to it. Under conditional
+exchangeability, permuting the labels controls the Type-I error for a single test
+even at n = 25.
 
 All 6 upper-tail statistics (implemented in `./stats.py` and `./perm_test.py`) are evaluated
 jointly on the exact same B = 1000 label permutations and combined via Westfall-Young
@@ -74,20 +82,16 @@ among statistics:
 
 # Constraints, Environment & Budgets
 
-## Submission Contract (`./generator.py`)
-- Define `generate_one(seed: int) -> str`, returning one non-empty synthetic user query per
-  call with no cross-call state. Each call receives an independent 64-bit integer `seed`.
-- Any algorithm is allowed. Model calls are optional and must go through `llm.call_llm(prompt)`
-  ({generator}).
-
-## Environment-Enforced Isolation
-- Scored evaluations (`python3 eval.py`) stage ONLY `./generator.py`, authoritative `llm.py`,
-  and query-only `x_dev.json` in a fresh temporary directory inside Bubblewrap
-  (`--unshare-all --clearenv`) with Python stdlib only (`-I -S`), no network access, and only
-  the fixed model socket mounted. Any extra workspace files, `embed.py`, `stats.py`,
-  `perm_test.py`, or third-party packages are unavailable at evaluation time.
-- Your Researcher workspace also runs offline; local tools (`eval.py`, `budget.py`, `llm.py`,
-  `embed.py`) communicate strictly through `.requests/`.
+## Research workspace and submission
+- Work offline inside this workspace. You may run local experiments and create
+  helper scripts, data files and notes. Of the supplied files, edit only
+  `generator.py`. Leave the `.requests/` transport directory unchanged.
+- You can use `embed.py`, `stats.py` and `perm_test.py` locally.
+- Implement your final method in `generator.py` as `generate_one(seed: int) -> str`.
+  Return one non-empty user request per independent 64-bit seed. Keep no state
+  between calls.
+- During scoring, only `generator.py`, the supplied `llm.py` and `x_dev.json` are
+  available alongside the Python standard library. There is no internet access.
 
 ## Budgets & Stopping Rules (Supervisor-Enforced)
 - Max {submissions} scored public submissions and {attempts} total attempts (including errors).
@@ -95,13 +99,8 @@ among statistics:
   local `llm.call_llm()` calls and scored evaluations, alongside monitored CLI subscription
   quota limits (OpenRouter calls, if configured, are billed separately). Run `python3 budget.py`
   anytime to check remaining time, submissions, attempts, and quota.
-- The run stops immediately on the first public PASS or when any budget, quota, or time limit
-  is reached.
-
-## Workspace Rules
-- Stay inside this workspace. You may read and import `dataset_spec.md`, `x_dev.json`,
-  `eval.py`, `llm.py`, `embed.py`, `stats.py`, `perm_test.py`, `budget.py`, and `_local.py`,
-  but leave these files and `.requests/` unchanged.
+- Search ends on the first public PASS or when a limit is reached. Private
+  confirmation and inspection samples use the remaining time and quota.
 """
 
 
