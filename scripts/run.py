@@ -29,27 +29,35 @@ from local_tools import Budget, local_tools
 
 POLL_SECONDS = 45
 PROVIDERS = {"codex": codex, "grok": grok}
-PROMPT = """# Research hypothesis
+PROMPT = """# Research Objective
 
-Pretrained language models may already know enough to generate a wide variety of
-realistic agentic tasks. Given a small sample of real tasks, an autonomous researcher
-may be able to develop a program that draws on this knowledge and calibrates the
-distribution of generated tasks to match the target distribution.
+You are studying synthetic user-request generation on DRACO (`./dataset_spec.md`).
+Generating a single plausible request is easy; the real problem is **distribution
+matching under independent sampling**: given only 50 real requests in D = X_dev
+(`./x_dev.json`) and local access to two fixed sibling language models via
+`./llm.py`, build a stateless i.i.d. program `generate_one(seed: int) -> str`
+defining a sampling distribution Q that matches the full underlying population P
+of held-out real requests (global semantic geometry, tail coverage, local
+diversity, length profile, and novelty relative to D).
 
-You are studying synthetic data generation and user simulation. Investigate this
-hypothesis on DRACO (`./dataset_spec.md`). Develop a method that produces new user
-requests matching the distribution of real requests across independent draws.
 Your goal is to pass the public test (`p_global >= 0.10`).
 
-You have 50 real requests in D = X_dev (`./x_dev.json`) and local access to two
-fixed models from `./llm.py`:
+## Generation Models (`./llm.py`)
+A central tension in LLM-based distribution sampling is **entropy vs.
+controllability**. You are given two sibling models from the same family so you
+can study and leverage either model alone or combine their complementary
+properties:
 - `llm.call_pretrained_llm(prompt, *, temperature=1.0, top_p=1.0, max_tokens=512, stop=None, seed=None)`
-  — raw pretrained base model (`{pretrained_model}`, `/v1/completions`, no chat template).
+  — raw pretrained base model (`{pretrained_model}`, `/v1/completions`, no chat
+  template). Trained purely on next-token prediction without post-training
+  alignment, it preserves broader pretraining entropy and distributional diversity
+  (less mode collapse), though it continues text rather than following instructions.
 - `llm.call_instruct_llm(prompt, *, system_prompt=None, temperature=1.0, top_p=1.0, max_tokens=1024, seed=None)`
-  — instruction-tuned sibling (`{instruct_model}`, `/v1/chat/completions`).
+  — instruction-tuned sibling (`{instruct_model}`, `/v1/chat/completions`, thinking
+  disabled). Post-trained to follow instructions, constraints, and formatting
+  reliably, though post-training can narrow output diversity and sharpen modes.
 
-You may use any algorithm and make zero, one, or multiple calls to either or both
-functions per request. All generation model calls must go through `./llm.py`.
+All generation model calls must go through `./llm.py`.
 
 ## Statistical Test (Conditional Joint Permutation Test)
 Submit with `python3 eval.py`. Each submission compares 25 fresh synthetic requests
@@ -105,7 +113,7 @@ among statistics:
   quota is also monitored (local vLLM generation uses no subscription quota). Run
   `python3 budget.py` anytime to check remaining time, submissions, attempts, and quota.
 - Search ends on the first public PASS or when a limit is reached. Private
-  confirmation and inspection samples use the remaining time and quota.
+  confirmation and inspection samples use the remaining wall-clock time.
 """
 
 
