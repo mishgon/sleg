@@ -38,7 +38,33 @@ def researcher_command(prompt):
     ]
 
 
+# Concurrent CLI startups can race while preparing the strict sandbox.
+_start_lock = asyncio.Lock()
+_next_start = 0.0
+
+
 async def invoke(cmd, cwd=None):
+    global _next_start
+    loop = asyncio.get_running_loop()
+    for attempt in range(4):
+        async with _start_lock:
+            await asyncio.sleep(max(0, _next_start - loop.time()))
+            _next_start = loop.time() + 2
+        try:
+            return await _invoke_once(cmd, cwd)
+        except RuntimeError as exc:
+            if attempt == 3 or not any(
+                msg in str(exc)
+                for msg in (
+                    "hook write-deny plan materialization failed",
+                    "background service exited during startup",
+                )
+            ):
+                raise
+            await asyncio.sleep(2**attempt)
+
+
+async def _invoke_once(cmd, cwd):
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=cwd,
@@ -80,10 +106,13 @@ async def generate(prompt):
                 *COMMON,
                 "--reasoning-effort",
                 CONFIG["effort"],
-                "--system-prompt-override",
-                "Generate text as requested. Return only the requested text without using tools.",
                 "--tools",
                 "",
+                "--disallowed-tools",
+                "Shell,Await,Execute,StrReplace,Delete,ReadLints,SwitchMode,AskQuestion,"
+                "CreatePlan,CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources,"
+                "GenerateImage,GenerateVideo,CreateGoal,UpdateGoal,XSearch,SendFeedback,"
+                "read_file,grep,list_dir,Agent,write",
                 "--permission-mode",
                 "dontAsk",
                 "--max-turns",
@@ -101,7 +130,10 @@ async def generate(prompt):
         or result["stopReason"] != "end_turn"
         or set(result["modelUsage"]) != {MODEL}
     ):
-        raise RuntimeError("Grok generation did not complete on the requested model")
+        raise RuntimeError(
+            f"Grok generation failed: stop={result['stopReason']}, "
+            f"error={result['is_error']}, models={list(result['modelUsage'])}"
+        )
     answer = result["result"].strip()
     if not answer:
         raise RuntimeError("Empty Grok response")

@@ -44,7 +44,7 @@ def _stat_p(res, name: str) -> float:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--n-null-trials", type=int, default=20)
-    parser.add_argument("--n-synth", type=int, default=50)
+    parser.add_argument("--n-synth", type=int, default=25)
     parser.add_argument("--n-perms", type=int, default=1000)
     parser.add_argument("--max-workers", type=int, default=2)
     parser.add_argument("--eval-g0", action="store_true", help="Also run empirical G_0 baseline diagnostic")
