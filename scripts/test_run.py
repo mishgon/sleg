@@ -18,6 +18,70 @@ import run
 import vllm_backend
 
 
+class VllmBackendTests(unittest.IsolatedAsyncioTestCase):
+    async def test_vllm_pretrained_and_instruct_endpoints(self):
+        seen = []
+
+        def fake_urlopen(request, timeout):
+            body = json.loads(request.data.decode("utf-8"))
+            seen.append((request.full_url, body))
+            if request.full_url.endswith("/chat/completions"):
+                return io.BytesIO(
+                    json.dumps({"choices": [{"message": {"content": " chat reply "}}]}).encode()
+                )
+            return io.BytesIO(json.dumps({"choices": [{"text": " raw continuation "}]}).encode())
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            raw = vllm_backend.complete(
+                {
+                    "kind": "pretrained",
+                    "prompt": "Example 1:\n",
+                    "temperature": 1.1,
+                    "top_p": 0.95,
+                    "max_tokens": 128,
+                    "stop": ["\n---"],
+                    "seed": 7,
+                }
+            )
+            chat = vllm_backend.complete(
+                {
+                    "kind": "instruct",
+                    "prompt": "Write one query",
+                    "system_prompt": "Be concise",
+                    "temperature": 0.8,
+                    "max_tokens": 256,
+                    "seed": 9,
+                }
+            )
+
+        self.assertEqual(raw, "raw continuation")
+        self.assertEqual(chat, "chat reply")
+        self.assertTrue(seen[0][0].endswith("/completions"))
+        self.assertEqual(seen[0][1]["model"], "google/gemma-4-31B")
+        self.assertEqual(seen[0][1]["stop"], ["\n---"])
+        self.assertEqual(seen[0][1]["seed"], 7)
+        self.assertTrue(seen[1][0].endswith("/chat/completions"))
+        self.assertEqual(seen[1][1]["model"], "google/gemma-4-31B-it")
+        self.assertEqual(seen[1][1]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(seen[1][1]["messages"][0], {"role": "system", "content": "Be concise"})
+
+    async def test_vllm_retries_and_fail_fast_4xx(self):
+        with patch.object(vllm_backend, "complete") as send, patch("asyncio.sleep") as wait:
+            send.side_effect = [HTTPError("", 503, "", {}, io.BytesIO()), URLError("reset"), "ok"]
+            self.assertEqual(
+                await vllm_backend.generate({"kind": "pretrained", "prompt": "hi"}), "ok"
+            )
+            self.assertEqual(wait.await_count, 2)
+            send.side_effect = HTTPError("", 400, "", {}, io.BytesIO(b"bad prompt"))
+            with self.assertRaisesRegex(RuntimeError, r"vLLM HTTP 400: bad prompt"):
+                await vllm_backend.generate({"kind": "instruct", "prompt": "hi"})
+            self.assertEqual(send.call_count, 4)
+            send.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                await vllm_backend.generate({"kind": "instruct", "prompt": "hi"})
+            self.assertEqual(send.call_count, 7)
+
+
 class ExperimentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -80,68 +144,6 @@ def generate_one(seed):
             await self.start()
         self.assertEqual(json.loads((self.folder / "probe.json").read_text()), ["lo"] * 3)
         self.generate.assert_not_awaited()
-
-    async def test_vllm_pretrained_and_instruct_endpoints(self):
-        seen = []
-
-        def fake_urlopen(request, timeout):
-            body = json.loads(request.data.decode("utf-8"))
-            seen.append((request.full_url, body))
-            if request.full_url.endswith("/chat/completions"):
-                return io.BytesIO(
-                    json.dumps({"choices": [{"message": {"content": " chat reply "}}]}).encode()
-                )
-            return io.BytesIO(json.dumps({"choices": [{"text": " raw continuation "}]}).encode())
-
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            raw = vllm_backend.complete(
-                {
-                    "kind": "pretrained",
-                    "prompt": "Example 1:\n",
-                    "temperature": 1.1,
-                    "top_p": 0.95,
-                    "max_tokens": 128,
-                    "stop": ["\n---"],
-                    "seed": 7,
-                }
-            )
-            chat = vllm_backend.complete(
-                {
-                    "kind": "instruct",
-                    "prompt": "Write one query",
-                    "system_prompt": "Be concise",
-                    "temperature": 0.8,
-                    "max_tokens": 256,
-                    "seed": 9,
-                }
-            )
-
-        self.assertEqual(raw, "raw continuation")
-        self.assertEqual(chat, "chat reply")
-        self.assertTrue(seen[0][0].endswith("/completions"))
-        self.assertEqual(seen[0][1]["model"], "google/gemma-4-31B")
-        self.assertEqual(seen[0][1]["stop"], ["\n---"])
-        self.assertEqual(seen[0][1]["seed"], 7)
-        self.assertTrue(seen[1][0].endswith("/chat/completions"))
-        self.assertEqual(seen[1][1]["model"], "google/gemma-4-31B-it")
-        self.assertEqual(seen[1][1]["chat_template_kwargs"], {"enable_thinking": False})
-        self.assertEqual(seen[1][1]["messages"][0], {"role": "system", "content": "Be concise"})
-
-    async def test_vllm_retries_and_fail_fast_4xx(self):
-        with patch.object(vllm_backend, "complete") as send, patch("asyncio.sleep") as wait:
-            send.side_effect = [HTTPError("", 503, "", {}, io.BytesIO()), URLError("reset"), "ok"]
-            self.assertEqual(
-                await vllm_backend.generate({"kind": "pretrained", "prompt": "hi"}), "ok"
-            )
-            self.assertEqual(wait.await_count, 2)
-            send.side_effect = HTTPError("", 400, "", {}, io.BytesIO(b"bad prompt"))
-            with self.assertRaisesRegex(RuntimeError, r"vLLM HTTP 400: bad prompt"):
-                await vllm_backend.generate({"kind": "instruct", "prompt": "hi"})
-            self.assertEqual(send.call_count, 4)
-            send.side_effect = TimeoutError()
-            with self.assertRaises(TimeoutError):
-                await vllm_backend.generate({"kind": "instruct", "prompt": "hi"})
-            self.assertEqual(send.call_count, 7)
 
     async def test_local_tools_and_budget(self):
         cli = self.folder / "codex"
