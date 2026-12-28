@@ -1,13 +1,13 @@
 """Immutable baseline generator G_0 (few-shot i.i.d. prompt).
 
-Used as the clean starting point for workspace/generator.py and for --eval-g0 diagnostics.
+Used for probe and audit diagnostics.
 """
 
 import json
 import random
 from pathlib import Path
 
-from llm import call_llm
+from llm import call_instruct_llm
 
 _X_DEV = [
     row["problem"]
@@ -28,4 +28,4 @@ def generate_one(seed: int) -> str:
         "and distribution.\n"
         "Output ONLY the user request itself, with no preamble, numbering, labels, or commentary."
     )
-    return call_llm(prompt)
+    return call_instruct_llm(prompt, seed=seed)

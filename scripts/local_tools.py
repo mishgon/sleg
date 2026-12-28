@@ -89,7 +89,13 @@ async def local_tools(work, state, budget, generate):
             if status != 200:
                 raise RuntimeError(report["error"])
             return report
-        if op == "generate" and isinstance(value, str) and value.strip():
+        if (
+            op == "generate"
+            and isinstance(value, dict)
+            and value.get("kind") in ("pretrained", "instruct")
+            and isinstance(value.get("prompt"), str)
+            and value["prompt"].strip()
+        ):
             result = await generate(value)
             if "error" in result:
                 raise RuntimeError(result["error"])

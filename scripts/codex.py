@@ -1,4 +1,4 @@
-"""One isolated Codex App Server thread per request, using the ChatGPT login."""
+"""Codex Researcher CLI launcher and ChatGPT subscription quota monitor."""
 
 import asyncio
 import json
@@ -6,9 +6,13 @@ import os
 import signal
 from contextlib import asynccontextmanager
 
-MODEL = "gpt-6.1-terra"
-EFFORT = "low"
-CONFIG = {"model": MODEL, "effort": EFFORT}
+RESEARCHER = {"model": "gpt-6.3-astra", "effort": "persistent"}
+SANDBOX_CONFIG = [
+    "-c",
+    'sandbox_mode="workspace-write"',
+    "-c",
+    "sandbox_workspace_write.network_access=false",
+]
 
 
 @asynccontextmanager
@@ -66,51 +70,6 @@ async def usage():
         if [w["windowDurationMins"] for w in windows] != [300, 10080]:
             raise ValueError("Unexpected Codex quota windows")
         return {"5h": windows[0]["usedPercent"], "week": windows[1]["usedPercent"]}
-
-
-async def generate(prompt):
-    async with app_server() as (request, receive):
-        result = await request(
-            "thread/start",
-            model=MODEL,
-            ephemeral=True,
-            allowProviderModelFallback=False,
-            baseInstructions="Generate text as requested.",
-            developerInstructions="Return only the requested text.",
-            isolatedDynamicTools=True,
-            environments=[],
-            selectedCapabilityRoots=[],
-        )
-        if result["model"] != MODEL:
-            raise RuntimeError("Unexpected generator model")
-        await request(
-            "turn/start",
-            threadId=result["thread"]["id"],
-            effort=EFFORT,
-            input=[{"type": "text", "text": prompt}],
-        )
-        answer = ""
-        while True:
-            event = await receive()
-            params = event.get("params", {})
-            if event.get("method") == "item/completed":
-                item = params["item"]
-                if item["type"] == "agentMessage":
-                    answer = item["text"].strip()
-            if event.get("method") == "turn/completed":
-                turn = params["turn"]
-                if turn["status"] != "completed" or not answer:
-                    raise RuntimeError(f"Terra generation failed: {turn.get('error')}")
-                return answer
-
-
-RESEARCHER = {"model": "gpt-6.3-astra", "effort": "persistent"}
-SANDBOX_CONFIG = [
-    "-c",
-    'sandbox_mode="workspace-write"',
-    "-c",
-    "sandbox_workspace_write.network_access=false",
-]
 
 
 def researcher_command(prompt):

@@ -29,17 +29,23 @@ are identical or explain which model capabilities the program used.
 
 ## Experiment
 
-Select one fixed pair per run. The same pair applies to local calls, public
-scoring, private confirmation and the inspection sample.
+All task generation runs locally on two vLLM servers — a raw pretrained base
+model and its instruction-tuned sibling — exposed via `llm.py`:
+- `llm.call_pretrained_llm(prompt, *, temperature=1.0, top_p=1.0, max_tokens=512, stop=None, seed=None)`
+  $\to$ `google/gemma-4-31B` (`/v1/completions`, raw next-token continuation, no chat template).
+- `llm.call_instruct_llm(prompt, *, system_prompt=None, temperature=1.0, top_p=1.0, max_tokens=1024, seed=None)`
+  $\to$ `google/gemma-4-31B-it` (`/v1/chat/completions`, thinking disabled).
 
-| Backend | Researcher | Generator | Quota windows |
-| --- | --- | --- | --- |
-| `codex` (default) | GPT-6.3 Astra Persistent | GPT-6.1 Terra low | 5 hours, week |
-| `grok` | Grok 4.7 xhigh with `/goal` | Grok 4.7 low | Ultra weekly |
+Select the Researcher CLI backend per run (`--backend codex` or `--backend grok`):
+
+| Backend | Researcher | Monitored CLI quota |
+| --- | --- | --- |
+| `codex` (default) | GPT-6.3 Astra Persistent | 5 hours, week |
+| `grok` | Grok 4.7 xhigh with `/goal` | Ultra weekly |
 
 Any algorithm satisfying the independent `generate_one(seed: int) -> str`
 contract is allowed. Each request may use zero, one or multiple calls to
-`llm.call_llm(prompt)`. The generation model is fixed before the run.
+`llm.call_pretrained_llm` and/or `llm.call_instruct_llm`.
 The Researcher can run local experiments and create helper scripts, data files
 and notes. The final method must fit in `generator.py` and keep no state
 between calls.
@@ -73,9 +79,11 @@ The CLI sandbox determines file visibility, so the workspace rule still applies.
 ## Run on H200
 
 Use Linux with user namespaces, Bubblewrap (`bwrap`), a merged `/usr` layout
-with `/usr/bin/python3`, Python 3.11+ and NumPy. Sign in to the chosen CLI.
-Tested with Codex 0.180.0 (ChatGPT login) and Grok 2.0.25 (Ultra).
-The DRACO split is already included. From the repository root run
+with `/usr/bin/python3`, Python 3.11+, NumPy, and vLLM with Gemma 4 support
+(verified on H200 with `vllm 0.24.0` + `transformers 5.14.1`). Sign in to the
+chosen Researcher CLI (`codex` or `grok`). The DRACO split is already included.
+
+From the repository root run:
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -84,44 +92,41 @@ codex login status  # Codex only
 grok usage --json   # Grok only
 ```
 
-If the local embedding endpoint is down, start it on a free GPU in a separate
-terminal. Set GPU to its index before running this command.
+Start the three local vLLM servers on free H200 GPUs (ports `8001`, `8002`, `8003`):
 
 ```bash
-CUDA_VISIBLE_DEVICES="$GPU" vllm serve Qwen/Qwen3-Embedding-8B \
+# 1. Embedding model (port 8001, ~16 GB VRAM)
+CUDA_VISIBLE_DEVICES="$GPU_EMBED" vllm serve Qwen/Qwen3-Embedding-8B \
   --runner pooling --host 127.0.0.1 --port 8001 --gpu-memory-utilization 0.25
+
+# 2. Pretrained base model (port 8002, ~65 GB BF16)
+CUDA_VISIBLE_DEVICES="$GPU_BASE" vllm serve google/gemma-4-31B \
+  --host 127.0.0.1 --port 8002 --max-model-len 16384 \
+  --limit-mm-per-prompt '{"image": 0, "audio": 0}' --gpu-memory-utilization 0.90
+
+# 3. Instruction-tuned model (port 8003, ~65 GB BF16)
+CUDA_VISIBLE_DEVICES="$GPU_IT" vllm serve google/gemma-4-31B-it \
+  --host 127.0.0.1 --port 8003 --max-model-len 16384 \
+  --limit-mm-per-prompt '{"image": 0, "audio": 0}' --gpu-memory-utilization 0.90
 ```
 
-Run the probe and audit separately for each backend. Check usage before
-scaling up. The two research commands below are alternatives.
+Run the probe, audit, and research runs:
 
 ```bash
-python3 scripts/audit_suite.py                  # no generator calls
-python3 scripts/run.py probe --backend grok     # one G0 sample
-python3 scripts/run.py audit --backend grok     # 25 G0 samples plus calibration
-./scripts/run_agent.sh --backend grok
+python3 scripts/audit_suite.py       # calibration & sensitivity (no generator calls)
+python3 scripts/run.py probe         # one G0 sample via local vLLM (no CLI login needed)
+python3 scripts/run.py audit         # 25 G0 samples + calibration (no CLI login needed)
 ./scripts/run_agent.sh --backend codex
+./scripts/run_agent.sh --backend grok
 ```
 
-To override the default generator, pass a fixed OpenRouter model ID to
-each command. The supervisor reads OPENROUTER_API_KEY from the environment
-or the repository .env file. OpenRouter usage is billed separately and
-is outside the CLI quota limits. Use a key with a spending limit.
-
-```bash
-source scripts/h200_proxy.sh
-python3 scripts/run.py probe --backend grok --openrouter-model vendor/model
-./scripts/run_agent.sh --backend grok --openrouter-model vendor/model
-```
-
-Each invocation starts a new budget. Defaults are two concurrent generation
-calls, 10800 seconds total, +3 percentage points weekly and, for Codex only,
-+10 points in the 5-hour window. Polling runs every 45 seconds. The supervisor
-stops on either threshold, 80% usage in a monitored window, a reported decrease,
-a failed read or a change in Grok pay-as-you-go spend. These limits are approximate.
-They include other sessions and usage can lag. Disable pay-as-you-go on the
-account if you need to exclude extra charges. See `./scripts/run_agent.sh --help`
-for overrides.
+Each invocation starts a new budget. Defaults are 8 concurrent local vLLM
+generation calls, 10800 seconds total, and (during `agent` runs) +3 percentage
+points weekly and, for Codex only, +10 points in the 5-hour window. Polling
+runs every 45 seconds. The supervisor stops on either threshold, 80% usage in a
+monitored window, a reported decrease, a failed read or a change in Grok
+pay-as-you-go spend. Local vLLM generation consumes no CLI subscription quota.
+See `./scripts/run_agent.sh --help` for overrides.
 
 ## Outputs
 
