@@ -23,6 +23,7 @@ class VllmBackendTests(unittest.IsolatedAsyncioTestCase):
         seen = []
 
         def fake_urlopen(request, timeout):
+            self.assertEqual(timeout, vllm_backend.REQUEST_TIMEOUT)
             body = json.loads(request.data.decode("utf-8"))
             seen.append((request.full_url, body))
             if request.full_url.endswith("/chat/completions"):
@@ -64,6 +65,27 @@ class VllmBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[1][1]["model"], "google/gemma-4-31B-it")
         self.assertEqual(seen[1][1]["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(seen[1][1]["messages"][0], {"role": "system", "content": "Be concise"})
+
+    async def test_vllm_normalizes_unsigned_64bit_seeds(self):
+        seen_seeds = []
+
+        def fake_urlopen(request, timeout):
+            self.assertEqual(timeout, vllm_backend.REQUEST_TIMEOUT)
+            body = json.loads(request.data.decode("utf-8"))
+            seen_seeds.append(body["seed"])
+            if request.full_url.endswith("/chat/completions"):
+                return io.BytesIO(json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode())
+            return io.BytesIO(json.dumps({"choices": [{"text": "ok"}]}).encode())
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            for kind in ("pretrained", "instruct"):
+                vllm_backend.complete({"kind": kind, "prompt": "p", "seed": 2**63})
+                vllm_backend.complete({"kind": kind, "prompt": "p", "seed": 2**64 - 1})
+
+        self.assertEqual(seen_seeds, [0, 2**63 - 1, 0, 2**63 - 1])
+        for s in seen_seeds:
+            self.assertGreaterEqual(s, 0)
+            self.assertLessEqual(s, 2**63 - 1)
 
     async def test_vllm_retries_and_fail_fast_4xx(self):
         with patch.object(vllm_backend, "complete") as send, patch("asyncio.sleep") as wait:
